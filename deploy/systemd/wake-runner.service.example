@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenCode bounded rolling-session wake runner
+After=wake.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/onebot-opencode-agent
+EnvironmentFile=-/opt/onebot-opencode-agent/.env
+ExecStart=/usr/bin/env node /opt/onebot-opencode-agent/scripts/wake-runner.js serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

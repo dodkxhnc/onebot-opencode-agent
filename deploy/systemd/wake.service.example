@@ -1,0 +1,14 @@
+[Unit]
+Description=OneBot v11 wake daemon (group, private, friend-request screening)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/onebot-opencode-agent
+EnvironmentFile=-/opt/onebot-opencode-agent/.env
+ExecStart=/usr/bin/env node /opt/onebot-opencode-agent/scripts/wake.js serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

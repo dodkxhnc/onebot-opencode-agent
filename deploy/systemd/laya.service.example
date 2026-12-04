@@ -1,0 +1,16 @@
+[Unit]
+Description=Local Laya small-model inference service (Unix socket)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/onebot-opencode-agent
+Environment=LAYA_MODEL_PATH=/opt/onebot-opencode-agent/data/laya/model
+Environment=LAYA_SOCKET=/opt/onebot-opencode-agent/data/laya/run/laya.sock
+Environment=LAYA_THREADS=4
+ExecStart=/opt/onebot-opencode-agent/data/laya/venv/bin/python /opt/onebot-opencode-agent/services/laya_server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

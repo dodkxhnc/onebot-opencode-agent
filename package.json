@@ -1,0 +1,23 @@
+{
+  "name": "onebot-opencode-agent",
+  "version": "0.1.0",
+  "description": "Wake-driven OneBot v11 + OpenCode + Laya agent orchestration layer (local small-model gating, cache-safe vision subagent, rolling sessions, two-stage friend-request screening)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "wake:serve": "node scripts/wake.js serve",
+    "wake:status": "node scripts/wake.js status",
+    "runner:serve": "node scripts/wake-runner.js serve",
+    "runner:status": "node scripts/wake-runner.js status",
+    "relay:serve": "node scripts/wake-relay.js",
+    "laya:bridge": "node scripts/laya-tcp-bridge.js"
+  },
+  "dependencies": {
+    "json5": "^2.2.3",
+    "ws": "^8.21.0"
+  }
+}

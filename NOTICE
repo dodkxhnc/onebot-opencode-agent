@@ -1,0 +1,9 @@
+onebot-opencode-agent
+Copyright 2026 dodkxhnc
+
+This product includes software developed as an independent OneBot v11 + OpenCode + Laya
+agent orchestration layer by dodkxhnc in collaboration with Antigravity (Google DeepMind).
+
+This repository does NOT contain, bundle, or redistribute SnowLuma, QQ client binaries,
+or any third-party OneBot runtime implementation. It interacts with external OneBot v11
+compatible runtimes solely through their HTTP/WebSocket APIs.

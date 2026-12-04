@@ -1,0 +1,16 @@
+[Unit]
+Description=Laya Unix-to-TCP bridge (for isolated container access)
+After=laya.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/onebot-opencode-agent
+Environment=LAYA_SOCKET=/opt/onebot-opencode-agent/data/laya/run/laya.sock
+Environment=LAYA_BRIDGE_HOST=127.0.0.1
+Environment=LAYA_BRIDGE_PORT=18790
+ExecStart=/usr/bin/env node /opt/onebot-opencode-agent/scripts/laya-tcp-bridge.js
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
