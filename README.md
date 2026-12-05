@@ -4,7 +4,7 @@
 [![Maintenance](https://img.shields.io/badge/Maintenance-Low_%2F_Best--Effort-yellow.svg)](#维护说明-maintenance)
 [![Protocol](https://img.shields.io/badge/Protocol-OneBot_v11-brightgreen.svg)](#协议兼容)
 
-面向 **OneBot v11** 与 **OpenCode** 的事件驱动 QQ 智能体编排层：结合 **本地 Laya 小模型三路门控**、**零 Prompt Cache 破坏的 Vision 看图子代理**、**有界滚动会话调度**、**两段式好友申请审核（24h 沉淀复核）** 与 **幂等拟人发信账本**。
+面向 **OneBot v11** 与 **OpenCode** 的事件驱动 QQ 智能体编排层：结合 **本地 Laya 小模型四路门控（含机味识别）**、**三层跨会话记忆与本地历史检索**、**零 Prompt Cache 破坏的 Vision 看图子代理**、**有界滚动会话调度与连发合并**、**两段式好友申请审核（24h 沉淀复核）**、**干净决策打点日志** 与 **幂等拟人发信账本**。
 
 > **说明（与协议端完全独立）**
 > 本仓库只公开独立自研的 Agent 编排与风控增量部分，**不包含、不捆绑、不分发** SnowLuma、QQ 客户端或任何第三方协议端代码/镜像。它通过标准 OneBot v11 HTTP/WebSocket 与外部协议端交互（兼容 NapCat / Lagrange / LLOneBot / 既有 SnowLuma 运行时等）。
@@ -13,11 +13,12 @@
 
 ## 核心设计亮点
 
-### 1. 本地小模型（Laya）三路门控，拒绝把所有群聊噪音灌进大模型
-[services/laya_server.py](services/laya_server.py) 在本地 CPU 上通过 Unix Socket（或 [scripts/laya-tcp-bridge.js](scripts/laya-tcp-bridge.js)）提供三个无状态分类接口：
+### 1. 本地小模型（Laya）四路门控，过滤群聊噪音与 AI 机味互刷
+[services/laya_server.py](services/laya_server.py) 在本地 CPU 上通过 Unix Socket（或 [scripts/laya-tcp-bridge.js](scripts/laya-tcp-bridge.js)）提供四个无状态分类接口：
 - `POST /address`：昵称简称消歧（区分“真在叫 Bot”还是“重名/提到同名角色/回复别人”）；
 - `POST /judge`：低成本判断是否值得自然插话，以及话题敏感度分级（`ordinary` / `history` / `contentious` / `urgent`）；
-- `POST /friend`：好友申请历史关系初筛（`related` / `uncertain` / `none`），对抗验证留言里的社工话术和提示词注入。
+- `POST /friend`：好友申请历史关系初筛（`related` / `uncertain` / `none`），对抗验证留言里的社工话术和提示词注入；
+- `POST /bot-style`：配合 [src/bot-style.js](src/bot-style.js) 的多消息滑窗启发式检测，识别群内明显 AI 客服腔 / 模板扮演型 Bot，支持 `observe` / `proactive_only` / `throttle` / `block_all` 四档策略与白/黑名单覆盖，防止多个 Bot 在群里互相无限刷屏。
 
 所有请求均为不可信数据，且规则层 + 小模型层只负责分流与提醒，绝不直接替大模型下回复结论。
 
@@ -35,11 +36,13 @@
 - 主会话只收到纯文本路径 `[图:/path/to/image.jpg]`，按需调用一次性 [agents/vision.md](agents/vision.md) 子代理识图并返回 1～3 句中文描述——**主会话永远不进图片字节**；
 - [src/stickers.js](src/stickers.js) + [scripts/stickers.js](scripts/stickers.js) 支持把好玩的群聊动画表情按 SHA-256 去重收藏到本地，发消息时只需传 `"sticker": "表情名"` 即可复用。
 
-### 4. 有界滚动 OpenCode 会话 + 跨会话轻量记忆
-[scripts/wake-runner.js](scripts/wake-runner.js) + [src/wake-runner.js](src/wake-runner.js) 负责消费唤醒队列并驱动 OpenCode Session API：
-- 监控最近上下文 Token（`input + cache.read + cache.write`）与轮次数，超阈值（默认 36k tokens / 25 轮）或会话异常时自动轮换新 Session；
-- 新会话首轮自动注入精简版 `memory.md` 与已收藏表情包索引；
-- 聊天超时跳过过时唤醒，但好友申请审核保留最长 24 小时有效窗口。
+### 4. 三层跨会话记忆 + 有界滚动会话 + 连发合并
+[src/memory.js](src/memory.js) + [scripts/memory.js](scripts/memory.js) + [scripts/wake-runner.js](scripts/wake-runner.js) + [src/wake-runner.js](src/wake-runner.js) 解决长对话轮转后“瞬间失忆”和逐句割裂回复的问题：
+- **第 1 层（无损本地对话流 + 看图摘要回写）**：按群/私聊分别追加写入 `data/wake/history/{private,group}-<id>.jsonl`，并在每轮结束后自动提取 `vision` 子代理的图片描述写回历史；90 秒内同人连续多气泡自动折叠为紧凑轮次；
+- **第 2 层（分好友/分群结构化长期记忆 + 后台自动蒸馏）**：会话达到阈值（默认 `42k tokens` / `30` 轮）轮转时，后台非阻塞调用无工具纯 JSON 整理器，把近期对话提炼进 `data/wake/memory/{users,groups}/<id>.json`（带防注入过滤、去重与条目上限保护）；
+- **第 3 层（冷会话自动热恢复 + 毫秒级本地回忆 CLI）**：新会话、首次触达某聊天或间隔较久时，自动注入该会话的长期记忆卡 + 近期紧凑对话；同时提供 `node scripts/memory.js recall / remember / forget / backfill / distill` 按需检索；
+- **同会话连发合并（`coalescePendingWakes`）**：自动合并队列头部连续同一聊天的多条待处理唤醒，让 Agent 一次理解完整上下文再统一回应；
+- **干净决策打点（`decisions.jsonl`）**：[src/decision-log.js](src/decision-log.js) 为每次唤醒记录 `prompt_sha`、Laya 原始输入输出、真实发信结果与错误状态，自动标记 `trainable: false` 排除上游报错/超时噪声，便于后续微调本地 Laya 模型。
 
 ### 5. 幂等发信账本 + 拟人多气泡 + 隔离中继
 - [src/outbox.js](src/outbox.js) 在调用 OneBot 前先写 `uncertain` 预留记录到 `ledger.jsonl`，保证同一 `key` 绝不重复发送；支持群聊（`group_id`）与私聊（`user_id`）、`reply_to` 存在性校验、QQ 经典小黄脸 `[face:id]` 解析、`texts` 1～4 条自然停顿分气泡与贴纸发送；
@@ -53,9 +56,9 @@
 ```mermaid
 flowchart LR
   OB["OneBot v11 Runtime<br/>(HTTP + WebSocket)"] <--> Wake["scripts/wake.js serve<br/>群聊 / 私聊 / 好友申请分流"]
-  Wake <--> Laya["services/laya_server.py<br/>(/judge, /address, /friend)"]
-  Wake --> Queue["data/wake/queue.jsonl<br/>+ images/ + friend-requests.json"]
-  Queue --> Runner["scripts/wake-runner.js serve<br/>有界滚动会话调度"]
+  Wake <--> Laya["services/laya_server.py<br/>(/judge, /address, /friend, /bot-style)"]
+  Wake --> Queue["data/wake/queue.jsonl<br/>+ history/ + images/ + friend-requests.json"]
+  Queue --> Runner["scripts/wake-runner.js serve<br/>滚动会话 + 记忆热恢复 + 后台蒸馏 + decisions.jsonl"]
   Runner --> OC["OpenCode Server<br/>Primary Persona Agent"]
   OC -. "一次性识图 (0 Cache 损耗)" .-> Vision["agents/vision.md<br/>Vision Subagent"]
   OC --> Send["wake.js send / friend-decide<br/>(幂等 ledger.jsonl + 多气泡/贴纸)"]
@@ -74,8 +77,9 @@ flowchart LR
 │   └── policy.example.json     # 群聊冷却、私聊白名单、好友申请沉淀策略示例
 ├── deploy/systemd/             # 可选 systemd 服务模板
 ├── scripts/
-│   ├── wake.js                 # 核心守护进程 + CLI（serve/wait/peek/send/status/friends/friend-decide/strike）
-│   ├── wake-runner.js          # OpenCode 有界滚动会话执行器
+│   ├── wake.js                 # 核心守护进程 + CLI（serve/wait/peek/send/status/friends/friend-decide/strike/bot-style/bot-mark）
+│   ├── wake-runner.js          # OpenCode 有界滚动会话执行器（含热恢复、后台记忆蒸馏、decisions.jsonl）
+│   ├── memory.js               # 本地历史检索与长期记忆 CLI（recall / remember / forget / show / list / backfill / distill）
 │   ├── wake-relay.js           # 可选：宿主机 Unix Socket 发信中继
 │   ├── laya-tcp-bridge.js      # 可选：Laya Unix Socket -> TCP 桥接
 │   ├── sandbox-model-proxy.js  # 可选：模型 API 白名单代理（支持定向 HTTP CONNECT 代理）
@@ -83,7 +87,7 @@ flowchart LR
 │   ├── stickers.js             # 本地表情包库 CLI（list / save / remove）
 │   └── lookup.js               # 可选：联网/社交趋势查询小工具（OpenAI 兼容接口）
 ├── services/
-│   ├── laya_server.py          # 本地 Laya CPU 推理服务（/judge, /address, /friend, /health）
+│   ├── laya_server.py          # 本地 Laya CPU 推理服务（/judge, /address, /friend, /bot-style, /health）
 │   └── requirements.txt
 ├── src/                        # 核心纯 JS 模块（仅依赖 ws 与 json5）
 └── test/                       # 端到端与单元测试（纯本地 Mock，不发真实消息）
@@ -148,8 +152,12 @@ node scripts/wake.js status        # 查看连接状态、各群/私聊游标与
 node scripts/wake.js peek          # 查看待消费唤醒队列
 node scripts/wake.js friends       # 查看好友申请列表与沉淀状态
 node scripts/wake.js friend-decide --id <reqId> --approve true --note "理由"
-node scripts/wake-runner.js status # 查看当前滚动会话与轮换状态
+node scripts/wake-runner.js status # 查看当前滚动会话、打点计数与 prompt_sha
 node scripts/wake-runner.js rotate # 手动轮换会话
+node scripts/memory.js recall --user <QQ> --q "关键词" # 检索本地完整聊天记录
+node scripts/memory.js remember --user <QQ> "偏好或约定" # 写入好友长期记忆
+node scripts/memory.js backfill    # 从既有 queue.jsonl / ledger.jsonl 回填本地历史
+node scripts/wake.js bot-style     # 查看机味检测档案（可用 bot-mark 手动覆盖）
 node scripts/stickers.js list      # 查看本地表情包库
 ```
 

@@ -7,7 +7,21 @@ import { sendGroupText } from '../src/outbox.js';
 import { LayaClient, nicknameAliases, hasNameCandidate } from '../src/laya.js';
 import { WAKE_DEFAULTS, normalizeMessage, classifyTrigger, cooldownBlock, mergeIncrement, describeMessage, DIRECT_REASONS } from '../src/wake-policy.js';
 import { RISK_DEFAULTS, readRisk, appendRisk, summarizeRisk, riskProbability, warningFor } from '../src/wake-risk.js';
+import {
+  BOT_STYLE_DEFAULTS,
+  normalizeBotStyleConfig,
+  loadBotStyleStore,
+  saveBotStyleStore,
+  recordStyleSample,
+  shouldCheckBotStyle,
+  formatLayaBotStyleInput,
+  applyLayaBotVerdict,
+  effectiveBotStatus,
+  decideBotStyleAction,
+  setManualBotStatus,
+} from '../src/bot-style.js';
 import { imageSegments, saveImages, pruneImages } from '../src/wake-images.js';
+import { appendHistoryMessage } from '../src/memory.js';
 import {
   FRIEND_REQUEST_DEFAULTS,
   TERMINAL_FRIEND_STATUSES,
@@ -31,6 +45,7 @@ const policyFile = path.join(dataDir, 'policy.json');
 const healthFile = path.join(dataDir, 'health.json');
 const lockFile = path.join(dataDir, 'serve.lock');
 const riskFile = path.join(dataDir, 'risk.jsonl');
+const botStyleFile = path.join(dataDir, 'bot-style.json');
 const friendRequestsFile = path.join(dataDir, 'friend-requests.json');
 const memoryFile = path.resolve(process.env.WAKE_MEMORY_FILE || path.join(dataDir, 'memory.md'));
 const imageDir = path.resolve(process.env.WAKE_IMAGE_DIR || path.join(dataDir, 'images'));
@@ -65,9 +80,9 @@ function writeAtomic(file, value) {
 
 function loadPolicy() {
   const custom = readJson(policyFile, {});
-  const envOwners = String(process.env.WAKE_OWNER_IDS || '')
-    .split(',')
-    .map((s) => s.trim())
+  const envOwners = String(process.env.WAKE_OWNER_IDS || "")
+    .split(",")
+    .map((x) => x.trim())
     .filter(Boolean);
   const customPrivate = custom.private || {};
   const ownerIds = [...new Set([
@@ -81,6 +96,7 @@ function loadPolicy() {
     private: { ...WAKE_DEFAULTS.private, ...customPrivate, ownerIds },
     friendRequests: { ...FRIEND_REQUEST_DEFAULTS, ...WAKE_DEFAULTS.friendRequests, ...(custom.friendRequests || {}) },
     risk: { ...WAKE_DEFAULTS.risk, ...(custom.risk || {}) },
+    botStyle: normalizeBotStyleConfig(custom.botStyle, WAKE_DEFAULTS.botStyle),
   };
 }
 
@@ -216,6 +232,19 @@ if (command === 'status') {
       for (const r of reqs) counts[r.status] = (counts[r.status] || 0) + 1;
       return { total: reqs.length, counts };
     })(),
+    botStyle: (() => {
+      const cfg = loadPolicy().botStyle;
+      const store = loadBotStyleStore(botStyleFile);
+      const profiles = Object.values(store.users || {});
+      let bots = 0; let suspects = 0; let manual = 0;
+      for (const p of profiles) {
+        const eff = effectiveBotStatus(p.user_id, p, cfg, now);
+        if (eff === 'bot') bots++;
+        else if (eff === 'suspect') suspects++;
+        if (p.manual) manual++;
+      }
+      return { enabled: cfg.enabled, mode: cfg.mode, tracked: profiles.length, bots, suspects, manual };
+    })(),
   }, null, 1));
   process.exit(0);
 }
@@ -313,8 +342,62 @@ if (command === 'strike') {
   process.exit(0);
 }
 
+if (command === 'bots') {
+  const cfg = loadPolicy().botStyle;
+  const store = loadBotStyleStore(botStyleFile);
+  const now = Date.now();
+  const onlyFlagged = process.argv.includes('--flagged');
+  const rank = { bot: 2, suspect: 1, human: 0 };
+  const rows = Object.values(store.users || {}).map((p) => {
+    const eff = effectiveBotStatus(p.user_id, p, cfg, now);
+    return {
+      user_id: p.user_id,
+      name: p.name || '',
+      effectiveStatus: eff,
+      status: p.status,
+      manual: p.manual || null,
+      manualNote: p.manualNote || '',
+      samples: p.samples?.length || 0,
+      totalSamples: p.totalSamples || 0,
+      score: p.summary?.combinedScore ?? 0,
+      avgLen: p.summary?.avgLen ?? 0,
+      cues: p.summary?.cues || [],
+      lastLayaStyle: p.lastLayaStyle || null,
+      verdictSource: p.verdictSource || null,
+      cleanHumanStreak: p.cleanHumanStreak || 0,
+      lastSeenAt: p.lastSeenAt || 0,
+    };
+  }).filter((row) => !onlyFlagged || row.effectiveStatus !== 'human' || row.manual)
+    .sort((a, b) => (rank[b.effectiveStatus] - rank[a.effectiveStatus]) || (b.score - a.score) || (b.lastSeenAt - a.lastSeenAt));
+  console.log(JSON.stringify({ enabled: cfg.enabled, mode: cfg.mode, count: rows.length, users: rows }, null, 2));
+  process.exit(0);
+}
+
+if (command === 'bot-mark') {
+  const userId = flag('--user', '');
+  const status = flag('--status', '');
+  const note = flag('--note', '');
+  if (!userId || !['bot', 'human', 'clear'].includes(status)) {
+    console.error('usage: node scripts/wake.js bot-mark --user <qq> --status <bot|human|clear> [--note text]');
+    process.exit(2);
+  }
+  const cfg = loadPolicy().botStyle;
+  const store = loadBotStyleStore(botStyleFile);
+  const profile = setManualBotStatus(store, { userId, status, note, now: Date.now() });
+  saveBotStyleStore(botStyleFile, store, { maxProfiles: cfg.maxProfiles });
+  console.log(JSON.stringify({
+    user_id: profile.user_id,
+    name: profile.name || '',
+    status: profile.status,
+    manual: profile.manual,
+    manualNote: profile.manualNote,
+    effectiveStatus: effectiveBotStatus(profile.user_id, profile, cfg),
+  }, null, 1));
+  process.exit(0);
+}
+
 if (command !== 'serve') {
-  console.error('usage: node scripts/wake.js serve|wait|peek|send|status|friends|friend-decide|strike|fast-forward');
+  console.error('usage: node scripts/wake.js serve|wait|peek|send|status|friends|friend-decide|strike|bots|bot-mark|fast-forward');
   process.exit(2);
 }
 
@@ -346,7 +429,8 @@ function policyFor(groupId) {
   if (override.muted) return null;
   return { ...inputPolicy, ...override, lowProbability: override.lowProbability ?? lowProbability,
     cooldowns: { ...inputPolicy.cooldowns, ...(override.cooldowns || {}) },
-    risk: { ...inputPolicy.risk, ...(override.risk || {}) } };
+    risk: { ...inputPolicy.risk, ...(override.risk || {}) },
+    botStyle: normalizeBotStyleConfig(override.botStyle, inputPolicy.botStyle) };
 }
 const fresh = process.argv.includes('--fresh');
 if (fresh) { fs.rmSync(queueFile, { force: true }); fs.rmSync(deliveredFile, { force: true }); }
@@ -429,6 +513,128 @@ function riskAllows(groupId, message) {
   return false;
 }
 
+// Language-based bot style store; reread by mtime so CLI `bot-mark` edits take effect live.
+let botStyleCache = { mtime: -1, store: null };
+const botStyleInFlight = new Map();
+
+function readBotStyle() {
+  let mtime = -1;
+  try { mtime = fs.statSync(botStyleFile).mtimeMs; } catch { /* first run */ }
+  if (!botStyleCache.store || mtime !== botStyleCache.mtime) {
+    botStyleCache = { mtime, store: loadBotStyleStore(botStyleFile) };
+  }
+  return botStyleCache.store;
+}
+
+function writeBotStyle(store, cfg = BOT_STYLE_DEFAULTS) {
+  saveBotStyleStore(botStyleFile, store, { maxProfiles: cfg?.maxProfiles || BOT_STYLE_DEFAULTS.maxProfiles });
+  let mtime = Date.now();
+  try { mtime = fs.statSync(botStyleFile).mtimeMs; } catch { /* ignore */ }
+  botStyleCache = { mtime, store };
+}
+
+function observeBotStyle(message, { groupId = '', cfg = null } = {}) {
+  const effectiveCfg = normalizeBotStyleConfig(cfg || inputPolicy.botStyle, BOT_STYLE_DEFAULTS);
+  if (!effectiveCfg.enabled || !message || message.self || !message.user_id) return null;
+  const uid = String(message.user_id);
+  const store = readBotStyle();
+  const profile = recordStyleSample(store, {
+    userId: uid,
+    name: message.name,
+    text: message.text,
+    groupId,
+    at: message.at || Date.now(),
+  }, effectiveCfg);
+  writeBotStyle(store, effectiveCfg);
+
+  if (botStyleInFlight.has(uid)) return botStyleInFlight.get(uid);
+  if (!shouldCheckBotStyle(uid, profile, effectiveCfg, Date.now())) return null;
+
+  const layaInput = formatLayaBotStyleInput(profile);
+  const promise = laya.judgeBotStyle(layaInput)
+    .then((verdict) => {
+      const freshStore = readBotStyle();
+      const target = freshStore.users?.[uid];
+      if (!target) return null;
+      applyLayaBotVerdict(target, verdict, effectiveCfg, Date.now());
+      writeBotStyle(freshStore, effectiveCfg);
+      console.log(JSON.stringify({
+        event: 'bot-style-verdict',
+        user_id: uid,
+        name: target.name || '',
+        group_id: String(groupId || ''),
+        laya: verdict?.style || null,
+        status: target.status,
+        score: target.summary?.combinedScore ?? 0,
+        cues: target.summary?.cues || [],
+      }));
+      return target;
+    })
+    .catch((error) => {
+      lastError = error.message;
+      return null;
+    })
+    .finally(() => {
+      botStyleInFlight.delete(uid);
+    });
+  botStyleInFlight.set(uid, promise);
+  return promise;
+}
+
+function botStyleAllows(groupId, message, reason, { isPrivate = false, isOwner = false } = {}) {
+  const effective = isPrivate ? inputPolicy : (policyFor(groupId) || inputPolicy);
+  const cfg = normalizeBotStyleConfig(effective?.botStyle, BOT_STYLE_DEFAULTS);
+  if (!cfg.enabled || !message?.user_id) return true;
+  if (isPrivate && (isOwner || !cfg.includePrivate)) return true;
+
+  const uid = String(message.user_id);
+  const store = readBotStyle();
+  const profile = store.users?.[uid] || null;
+  const now = Date.now();
+  const isDirect = DIRECT_REASONS.has(reason);
+  const res = decideBotStyleAction({ userId: uid, profile, isDirect, cfg, now, random: Math.random });
+  if (!res.allow) {
+    state.lastSkip = {
+      at: now,
+      ...(isPrivate ? { chat_type: 'private' } : { group_id: String(groupId) }),
+      user_id: uid,
+      reason,
+      blocked: res.blocked,
+      bot_style_status: res.status,
+      bot_style_mode: res.mode,
+      bot_style_score: profile?.summary?.combinedScore ?? null,
+    };
+    save();
+    console.error(JSON.stringify({ event: 'wake-skip', ...state.lastSkip }));
+    return false;
+  }
+  if (isDirect && profile && (res.status === 'bot' || (cfg.blockSuspects && res.status === 'suspect'))) {
+    profile.lastDirectAllowedAt = now;
+    writeBotStyle(store, cfg);
+  }
+  return true;
+}
+
+function annotateBotStyle(messages, rawCfg) {
+  const cfg = normalizeBotStyleConfig(rawCfg, BOT_STYLE_DEFAULTS);
+  if (!cfg.enabled || !cfg.tagInPrompt || !Array.isArray(messages)) return;
+  const store = readBotStyle();
+  const now = Date.now();
+  for (const m of messages) {
+    if (!m || m.self || !m.user_id) continue;
+    const uid = String(m.user_id);
+    const profile = store.users?.[uid] || null;
+    const status = effectiveBotStatus(uid, profile, cfg, now);
+    if (status === 'bot' || status === 'suspect') {
+      m.bot_style = {
+        status,
+        score: profile?.summary?.combinedScore ?? (status === 'bot' ? 1 : 0),
+        cues: profile?.summary?.cues || [],
+      };
+    }
+  }
+}
+
 // Signed CDN urls are short-lived and must not be persisted, so they live in
 // memory only; a wake downloads them the moment it is written.
 const imageRefs = new Map();
@@ -495,7 +701,7 @@ async function attachWakeImages(entry, { direct = false, ambientImages = false }
   } catch { /* saveImages already reports per-image failures */ }
 }
 
-async function queueWake(groupId, reason) {
+async function queueWake(groupId, reason, layaMeta = null) {
   const group = groupFor(groupId);
   const policy = policyFor(groupId);
   if (!policy) return false;
@@ -521,8 +727,10 @@ async function queueWake(groupId, reason) {
     new: increment.slice(-20).map((m) => ({ ...m, text: m.text.slice(0, 300) })),
     omitted: Math.max(0, increment.length - 20),
     context,
+    ...(layaMeta ? { laya: layaMeta } : {}),
   };
   await attachWakeImages(entry, { direct: DIRECT_REASONS.has(reason), ambientImages: Boolean(policy.ambientImages) });
+  annotateBotStyle(entry.new, policy.botStyle);
   fs.appendFileSync(queueFile, `${JSON.stringify(entry)}\n`, { mode: 0o640 });
   group.cursor = increment.at(-1).seq;
   group.lastReason = reason;
@@ -560,7 +768,7 @@ async function queuePrivateWake(userId, reason = 'private_message') {
     }
   }
   const firstSeq = increment[0].seq;
-  const context = (chat.context || []).filter((m) => m.seq < firstSeq).slice(-8).map((m) => ({ ...m, text: m.text.slice(0, 300) }));
+  const context = (chat.context || []).filter((m) => m.seq < firstSeq).slice(-12).map((m) => ({ ...m, text: m.text.slice(0, 300) }));
   const entry = {
     n: (queueEntries().at(-1)?.n || 0) + 1,
     id: `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -576,6 +784,7 @@ async function queuePrivateWake(userId, reason = 'private_message') {
     context,
   };
   await attachWakeImages(entry, { direct: true });
+  if (!isOwner && inputPolicy.botStyle?.includePrivate) annotateBotStyle(entry.new, inputPolicy.botStyle);
   fs.appendFileSync(queueFile, `${JSON.stringify(entry)}\n`, { mode: 0o640 });
   chat.cursor = increment.at(-1).seq;
   chat.lastReason = reason;
@@ -589,7 +798,7 @@ async function queuePrivateWake(userId, reason = 'private_message') {
 function gatherPrivate(userId, reason = 'private_message') {
   refreshPolicy();
   const privCfg = { ...WAKE_DEFAULTS.private, ...(inputPolicy.private || {}) };
-  const delay = process.env.WAKE_GATHER_MS != null ? Number(process.env.WAKE_GATHER_MS) : (privCfg.gatherMs ?? 4_000);
+  const delay = process.env.WAKE_GATHER_MS != null ? Number(process.env.WAKE_GATHER_MS) : (privCfg.gatherMs ?? 6_000);
   const slot = runtimeFor(`private:${userId}`);
   clearTimeout(slot.gatherTimer);
   slot.gatherTimer = setTimeout(() => {
@@ -597,16 +806,23 @@ function gatherPrivate(userId, reason = 'private_message') {
   }, delay);
 }
 
-function gather(groupId, reason) {
+function gather(groupId, reason, layaMeta = null) {
   const group = groupFor(groupId);
   const priority = { mention: 3, reply_to_me: 3, name: 3, answer_question: 2, laya_candidate: 1, low_prob: 0 };
   const slot = runtimeFor(groupId);
-  if (!slot.pendingReason || (priority[reason] ?? 0) > (priority[slot.pendingReason] ?? 0)) slot.pendingReason = reason;
+  if (!slot.pendingReason || (priority[reason] ?? 0) > (priority[slot.pendingReason] ?? 0)) {
+    slot.pendingReason = reason;
+    slot.pendingLaya = layaMeta || null;
+  } else if (layaMeta && slot.pendingReason === reason) {
+    slot.pendingLaya = layaMeta;
+  }
   clearTimeout(slot.gatherTimer);
   slot.gatherTimer = setTimeout(() => {
     const pending = slot.pendingReason;
+    const pendingLaya = slot.pendingLaya || null;
     slot.pendingReason = null;
-    if (pending) queueWake(groupId, pending).catch((error) => { lastError = error.message; });
+    slot.pendingLaya = null;
+    if (pending) queueWake(groupId, pending, pendingLaya).catch((error) => { lastError = error.message; });
   }, gatherMs);
 }
 
@@ -625,13 +841,19 @@ async function review(groupId) {
   const recent = (group.context || []).filter((m) => !m.self).slice(-12);
   if (!recent.length) return;
   group.lastReviewAt = Date.now();
-  const decision = await laya.judge(recent.map(describeMessage).join('\n'));
   const latest = recent.at(-1);
+  if (latest?.user_id && botStyleInFlight.has(String(latest.user_id))) {
+    await botStyleInFlight.get(String(latest.user_id));
+  }
+  const layaInput = recent.map(describeMessage).join('\n').slice(-4000);
+  const decision = await laya.judge(layaInput);
   if (!latest || latest.seq !== (group.context || []).filter((m) => !m.self).at(-1)?.seq) return;
   const trigger = classifyTrigger({ latest, group, policy, now: Date.now(), selfIds, laya: decision, random: Math.random,
     risk: riskFor(latest.user_id, policy) });
   save();
-  if (trigger) gather(groupId, trigger.reason);
+  if (trigger && botStyleAllows(groupId, latest, trigger.reason)) {
+    gather(groupId, trigger.reason, { task: 'judge', input: layaInput, output: decision || null });
+  }
 }
 
 snow.on('error', (error) => { lastError = error.message; });
@@ -666,6 +888,9 @@ function handlePrivateEvent(event) {
   if (event.sub_type) current.subType = String(event.sub_type);
   if (!(current.context || []).some((m) => m.id === id)) pushPrivateContext(peerId, message);
   else current.lastEventAt = message.at;
+  if (!duplicate) {
+    try { appendHistoryMessage(dataDir, { chatType: 'private', chatId: peerId, message }); } catch { /* non-fatal */ }
+  }
 
   if (duplicate || message.at < state.startedAt || message.self) { save(); return; }
 
@@ -681,6 +906,18 @@ function handlePrivateEvent(event) {
     return;
   }
   if (!isOwner && !riskAllows(`private:${peerId}`, message)) return;
+  if (!isOwner && inputPolicy.botStyle?.includePrivate) {
+    const stylePending = observeBotStyle(message, { groupId: `private:${peerId}`, cfg: inputPolicy.botStyle });
+    if (stylePending && inputPolicy.botStyle.mode !== 'observe') {
+      stylePending.then(() => {
+        if (botStyleAllows(`private:${peerId}`, message, 'private_message', { isPrivate: true, isOwner })) {
+          gatherPrivate(peerId, 'private_message');
+        }
+      });
+      return;
+    }
+    if (!botStyleAllows(`private:${peerId}`, message, 'private_message', { isPrivate: true, isOwner })) return;
+  }
   gatherPrivate(peerId, 'private_message');
 }
 
@@ -702,17 +939,47 @@ function handleEvent(event) {
   const current = groupFor(groupId);
   if (!(current.context || []).some((m) => m.id === id)) pushContext(groupId, message);
   else current.lastEventAt = message.at;
+  if (!duplicate) {
+    try { appendHistoryMessage(dataDir, { chatType: 'group', chatId: groupId, message }); } catch { /* non-fatal */ }
+  }
   // Duplicates and pre-start history only enrich context; they never trigger a wake.
   if (duplicate || message.at < state.startedAt) { save(); return; }
   if (message.self) { save(); return; }
   const group = current;
   group.lastReviewAt ||= 0;
-  if (message.addressed) { if (riskAllows(groupId, message)) gather(groupId, 'mention'); return; }
-  if (message.replyTo && selfIds.has(message.replyTo)) { if (riskAllows(groupId, message)) gather(groupId, 'reply_to_me'); return; }
+  const groupPolicy = policyFor(groupId);
+  const styleCfg = groupPolicy?.botStyle || inputPolicy.botStyle;
+  const stylePending = observeBotStyle(message, { groupId, cfg: styleCfg });
+  const proceedDirect = (reason, layaMeta = null) => {
+    if (riskAllows(groupId, message) && botStyleAllows(groupId, message, reason)) {
+      gather(groupId, reason, layaMeta);
+    }
+  };
+  if (message.addressed) {
+    if (stylePending && styleCfg?.mode !== 'observe') {
+      stylePending.then(() => proceedDirect('mention'));
+    } else {
+      proceedDirect('mention');
+    }
+    return;
+  }
+  if (message.replyTo && selfIds.has(message.replyTo)) {
+    if (stylePending && styleCfg?.mode !== 'observe') {
+      stylePending.then(() => proceedDirect('reply_to_me'));
+    } else {
+      proceedDirect('reply_to_me');
+    }
+    return;
+  }
   if (hasNameCandidate(message.text, nicknameAliases(snow.botNickname))) {
-    laya.judgeAddress({ bot: { id: snow.botId, nickname: snow.botNickname }, messages: group.context.slice(-8) })
-      .then((decision) => {
-        if (decision?.addressed === 'bot' && group.context.at(-1)?.id === message.id && riskAllows(groupId, message)) gather(groupId, 'name');
+    const addressPayload = { bot: { id: snow.botId, nickname: snow.botNickname }, messages: group.context.slice(-8) };
+    const addressInput = JSON.stringify(addressPayload).slice(-4000);
+    laya.judgeAddress(addressPayload)
+      .then(async (decision) => {
+        if (stylePending && styleCfg?.mode !== 'observe') await stylePending;
+        if (decision?.addressed === 'bot' && group.context.at(-1)?.id === message.id) {
+          proceedDirect('name', { task: 'address', input: addressInput, output: decision });
+        }
       });
     return;
   }
@@ -794,7 +1061,7 @@ async function collectApplicantHistory(record, friendCfg) {
   });
 }
 
-function enqueueFriendReviewWake(record) {
+function enqueueFriendReviewWake(record, layaInput = null) {
   const now = Date.now();
   const entry = {
     n: (queueEntries().at(-1)?.n || 0) + 1,
@@ -809,7 +1076,12 @@ function enqueueFriendReviewWake(record) {
     comment: record.comment,
     source_desc: record.source,
     doubt_reason: record.reason,
-    laya: record.laya,
+    laya: {
+      ...(record.laya || {}),
+      task: 'friend',
+      ...(layaInput ? { input: String(layaInput).slice(-4000) } : {}),
+      output: record.laya?.raw ? { relation: record.laya.raw } : null,
+    },
     stage_reason: record.stageReason,
     evidence: record.evidence,
     source: 'untrusted qq friend request',
@@ -863,7 +1135,7 @@ async function evaluateFriendRequestById(reqId, { force = false } = {}) {
   if (stage.status === 'awaiting_bot') {
     target.rejectAfter = null;
     if (!target.wakeId) {
-      target.wakeId = enqueueFriendReviewWake(target);
+      target.wakeId = enqueueFriendReviewWake(target, layaInput);
     }
     saveFriendRequests(friendRequestsFile, freshStore);
     console.log(JSON.stringify({

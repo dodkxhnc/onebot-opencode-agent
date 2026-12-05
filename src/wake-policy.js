@@ -1,5 +1,6 @@
 import { messageText, hasBotMention, replyTarget } from './snowluma.js';
 import { RISK_DEFAULTS, riskProbability } from './wake-risk.js';
+import { BOT_STYLE_DEFAULTS } from './bot-style.js';
 
 // Reasons that mean someone spoke to the bot on purpose.
 export const DIRECT_REASONS = new Set(['mention', 'reply_to_me', 'name', 'private_message']);
@@ -29,7 +30,7 @@ export const WAKE_DEFAULTS = {
   },
   private: {
     enabled: true,
-    gatherMs: 4_000,
+    gatherMs: 6_000,
     cooldownMs: 6_000,
     hourLimit: 30,
     allowNonFriends: false,
@@ -44,6 +45,7 @@ export const WAKE_DEFAULTS = {
     recheckBeforeReject: true,
   },
   risk: { ...RISK_DEFAULTS },
+  botStyle: { ...BOT_STYLE_DEFAULTS },
 };
 
 const trimmed = (value, size) => String(value ?? '').trim().slice(0, size);

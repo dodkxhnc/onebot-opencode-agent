@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatWakePrompt,
+  coalescePendingWakes,
+  shouldHydrateChat,
   latestContextTokens,
   shouldRotateSession,
   ensureHealthySession,
@@ -95,8 +97,8 @@ test('latestContextTokens extracts input + cache read + cache write from latest 
 test('shouldRotateSession enforces context limit, turn limit, and failed recovery', () => {
   assert.equal(shouldRotateSession({ session: null }).rotate, true);
   assert.equal(shouldRotateSession({ session: { id: 's1', outcome: 'failed' } }).reason, 'failed');
-  assert.equal(shouldRotateSession({ session: { id: 's1' }, contextTokens: 36000, turns: 5 }).rotate, true);
-  assert.equal(shouldRotateSession({ session: { id: 's1' }, contextTokens: 12000, turns: 25 }).rotate, true);
+  assert.equal(shouldRotateSession({ session: { id: 's1' }, contextTokens: 42000, turns: 5 }).rotate, true);
+  assert.equal(shouldRotateSession({ session: { id: 's1' }, contextTokens: 12000, turns: 30 }).rotate, true);
   assert.equal(shouldRotateSession({ session: { id: 's1' }, contextTokens: 12000, turns: 10 }).rotate, false);
 });
 
@@ -113,10 +115,66 @@ test('ensureHealthySession rotates automatically when context exceeds cap', asyn
     }
     throw new Error(`unexpected ${method} ${route}`);
   };
-  const state = { sessionId: 'ses_old', turns: 10, rotations: 0 };
+  const state = {
+    sessionId: 'ses_old',
+    turns: 10,
+    rotations: 0,
+    seenChatsInSession: { 'private:200002': { lastTurn: 9, lastAt: 1000 } },
+    touchedChatsInSession: { 'private:200002': { chatType: 'private', chatId: '200002', name: '小明' } },
+  };
   const res = await ensureHealthySession(api, state, { maxContextTokens: 36000, maxTurns: 25 });
   assert.equal(res.rotated, true);
   assert.equal(res.sessionId, 'ses_new_1');
   assert.equal(state.turns, 0);
   assert.equal(state.rotations, 1);
+  assert.deepEqual(state.seenChatsInSession, {});
+  assert.deepEqual(state.touchedChatsInSession, {});
+  assert.equal(res.previousTouchedChats.length, 1);
+  assert.equal(res.previousTouchedChats[0].chatId, '200002');
+});
+
+test('coalescePendingWakes merges consecutive same-chat wakes and stops at other chats', () => {
+  const entries = [
+    { n: 10, id: 'w10', at: 1000, chat_type: 'private', user_id: '200002', user_name: '小明', reason: 'private_message', context: [{ id: 'c1', text: 'hi' }], new: [{ id: 'm1', text: '那我吃饭了吗' }], omitted: 0 },
+    { n: 11, id: 'w11', at: 2000, chat_type: 'private', user_id: '200002', user_name: '小明', reason: 'private_message', context: [{ id: 'c2', text: 'x' }], new: [{ id: 'm2', text: '看看你忘记没有' }], omitted: 0 },
+    { n: 12, id: 'w12', at: 3000, chat_type: 'group', group_id: '300001', reason: 'mention', new: [{ id: 'g1', text: 'hello' }], omitted: 0 },
+  ];
+  const picked = coalescePendingWakes(entries, 9);
+  assert.equal(picked.lastN, 11);
+  assert.deepEqual(picked.mergedNs, [10, 11]);
+  assert.deepEqual(picked.entry.new.map((m) => m.text), ['那我吃饭了吗', '看看你忘记没有']);
+  assert.equal(picked.entry.context[0].id, 'c1');
+});
+
+test('shouldHydrateChat triggers on fresh session, unseen chat, time gap, or turn gap', () => {
+  const now = 10_000_000;
+  assert.equal(shouldHydrateChat({ isFreshSession: true, chatType: 'private', chatKey: 'private:1', state: {}, now }), true);
+  assert.equal(shouldHydrateChat({ isFreshSession: false, chatType: 'private', chatKey: 'private:1', state: { turns: 3, seenChatsInSession: {} }, now }), true);
+  assert.equal(shouldHydrateChat({ isFreshSession: false, chatType: 'private', chatKey: 'private:1', state: { turns: 5, seenChatsInSession: { 'private:1': { lastTurn: 4, lastAt: now - 60_000 } } }, now }), false);
+  assert.equal(shouldHydrateChat({ isFreshSession: false, chatType: 'private', chatKey: 'private:1', state: { turns: 12, seenChatsInSession: { 'private:1': { lastTurn: 4, lastAt: now - 60_000 } } }, now }), true);
+  assert.equal(shouldHydrateChat({ isFreshSession: false, chatType: 'private', chatKey: 'private:1', state: { turns: 5, seenChatsInSession: { 'private:1': { lastTurn: 4, lastAt: now - 25 * 60_000 } } }, now }), true);
+});
+
+test('formatWakePrompt embeds per-chat memory card and hydrated history when provided', () => {
+  const prompt = formatWakePrompt(
+    {
+      n: 2990,
+      at: Date.UTC(2026, 11, 5, 10, 0),
+      chat_type: 'private',
+      user_id: '200002',
+      user_name: '小明',
+      reason: 'private_message',
+      context: [{ id: 'old', text: '旧消息' }],
+      new: [{ id: 'n1', user_id: '200002', name: '小明', text: '那我吃的什么你还记得吗' }],
+    },
+    {
+      chatMemoryCard: '画像/关系: 群里认识的好友\n- (f1) 12-05 晚饭吃的大白饭',
+      recentHistoryText: '- [17:29] 小明: 吃的大白饭\n- [17:29] 我: 大白饭哈哈哈',
+    },
+  );
+  assert.match(prompt, /\[关于好友 小明\(u:200002\) 的长期记忆/);
+  assert.match(prompt, /\[近期私聊记录（已跨会话恢复/);
+  assert.match(prompt, /吃的大白饭/);
+  assert.doesNotMatch(prompt, /前文:/);
+  assert.match(prompt, /scripts\/memory\.js recall --user 200002/);
 });

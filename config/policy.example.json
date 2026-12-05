@@ -14,11 +14,18 @@
   },
   "private": {
     "enabled": true,
-    "gatherMs": 4000,
+    "gatherMs": 6000,
     "cooldownMs": 6000,
     "hourLimit": 30,
     "allowNonFriends": false,
     "ownerIds": []
+  },
+  "botStyle": {
+    "enabled": true,
+    "mode": "observe",
+    "directProbability": 0.25,
+    "directCooldownMs": 1800000,
+    "includePrivate": false
   },
   "friendRequests": {
     "enabled": true,

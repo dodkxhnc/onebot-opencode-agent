@@ -5,7 +5,7 @@ import path from 'node:path';
 const socketPath = process.env.LAYA_SOCKET || path.resolve('data/laya/run/laya.sock');
 const host = process.env.LAYA_BRIDGE_HOST || '127.0.0.1';
 const port = Number(process.env.LAYA_BRIDGE_PORT || 18790);
-const allowed = new Set(['/judge', '/address', '/friend', '/health']);
+const allowed = new Set(['/judge', '/address', '/friend', '/bot-style', '/health']);
 
 http.createServer((req, res) => {
   if (!allowed.has(req.url)) { res.writeHead(403); res.end('Route denied'); return; }

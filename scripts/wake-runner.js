@@ -5,12 +5,33 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   RUNNER_DEFAULTS,
+  wakeChatKey,
+  coalescePendingWakes,
+  shouldHydrateChat,
   formatWakePrompt,
   readJsonSafe,
   writeJsonAtomic,
   readQueueEntries,
   ensureHealthySession,
 } from '../src/wake-runner.js';
+import {
+  computePromptVersion,
+  fileByteSize,
+  summarizeLedgerTurn,
+  extractAssistantTurnMeta,
+  buildDecisionRecord,
+  appendDecisionLog,
+} from '../src/decision-log.js';
+import {
+  MEMORY_DEFAULTS,
+  loadMemoryProfile,
+  formatMemoryCard,
+  recallHistory,
+  extractVisionCaptions,
+  appendHistoryCaption,
+  distillChatMemory,
+} from '../src/memory.js';
+import { readOpenCodeProviderByName } from '../src/config.js';
 import { DEFAULT_STICKERS_DIR, summarizeStickers } from '../src/stickers.js';
 
 const execFileAsync = promisify(execFile);
@@ -21,6 +42,9 @@ const deliveredFile = path.join(dataDir, 'delivered.json');
 const stateFile = path.join(dataDir, 'runner-state.json');
 const lockFile = path.join(dataDir, 'runner.lock');
 const memoryFile = path.join(dataDir, 'memory.md');
+const ledgerFile = path.join(dataDir, 'ledger.jsonl');
+const friendRequestsFile = path.join(dataDir, 'friend-requests.json');
+const decisionsFile = path.join(dataDir, 'decisions.jsonl');
 
 const OPENCODE_BIN = process.env.OPENCODE_BIN || 'opencode';
 const OPENCODE_HOME = process.env.OPENCODE_HOME || process.env.HOME || os.homedir();
@@ -36,6 +60,10 @@ const MODEL_CONFIG = (process.env.RUNNER_MODEL_PROVIDER && process.env.RUNNER_MO
 const MAX_CONTEXT_TOKENS = Number(process.env.RUNNER_MAX_CONTEXT_TOKENS || RUNNER_DEFAULTS.maxContextTokens);
 const MAX_TURNS = Number(process.env.RUNNER_MAX_TURNS || RUNNER_DEFAULTS.maxTurns);
 const MAX_WAKE_AGE_MS = Number(process.env.RUNNER_MAX_WAKE_AGE_MS || RUNNER_DEFAULTS.maxWakeAgeMs);
+
+const DISTILL_ENABLED = process.env.MEMORY_DISTILL_ENABLED !== '0';
+const DISTILL_PROVIDER = process.env.MEMORY_DISTILL_PROVIDER || MODEL_CONFIG?.providerID || '';
+const DISTILL_MODEL = process.env.MEMORY_DISTILL_MODEL || MODEL_CONFIG?.id || MEMORY_DEFAULTS.distillModel;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -86,7 +114,9 @@ if (command === 'status') {
   } catch { alive = false; }
   const delivered = readJsonSafe(deliveredFile, { n: 0 });
   const queued = readQueueEntries(queueFile).filter((e) => e.n > (delivered.n || 0)).length;
-  console.log(JSON.stringify({ runner: { pid, alive }, deliveredThrough: delivered.n || 0, queued, state }, null, 2));
+  const decisionsLogged = readQueueEntries(decisionsFile).length;
+  const promptVersion = computePromptVersion(AGENT_NAME, { opencodeHome: OPENCODE_HOME, workDir: WORK_DIR });
+  console.log(JSON.stringify({ runner: { pid, alive }, deliveredThrough: delivered.n || 0, queued, decisionsLogged, promptVersion, state }, null, 2));
   process.exit(0);
 }
 
@@ -147,13 +177,47 @@ async function waitUntilIdle(sessionId, timeoutMs = RUNNER_DEFAULTS.turnWaitTime
   return false;
 }
 
+let distillQueue = Promise.resolve();
+function scheduleBackgroundDistill(chats) {
+  if (!DISTILL_ENABLED || !DISTILL_PROVIDER || !DISTILL_MODEL || !Array.isArray(chats) || !chats.length) return;
+  const ordered = [...chats].sort((a, b) => Number(b.chatType === 'private') - Number(a.chatType === 'private'));
+  distillQueue = distillQueue.then(async () => {
+    let provider = null;
+    try { provider = readOpenCodeProviderByName(DISTILL_PROVIDER); } catch { provider = null; }
+    if (!provider) return;
+    for (const chat of ordered) {
+      if (stopping) break;
+      try {
+        const res = await distillChatMemory({
+          dataDir,
+          chatType: chat.chatType,
+          chatId: chat.chatId,
+          chatName: chat.name || '',
+          provider,
+          model: DISTILL_MODEL,
+        });
+        if (res.updated) {
+          console.log(JSON.stringify({ event: 'memory-distilled', ...res }));
+        }
+      } catch (err) {
+        console.error(JSON.stringify({ event: 'memory-distill-error', chat: `${chat.chatType}:${chat.chatId}`, error: err.message }));
+      }
+    }
+  }).catch(() => {});
+}
+
 const state = loadState();
+state.seenChatsInSession ||= {};
+state.touchedChatsInSession ||= {};
 // Ensure an initial session exists on boot so a TUI client can attach immediately.
 try {
   const init = await ensureHealthySession(opencodeApi, state, sessionOpts);
   state.lastError = null;
   saveState(state);
   console.log(JSON.stringify({ event: 'runner-ready', ...init, maxContextTokens: MAX_CONTEXT_TOKENS, maxTurns: MAX_TURNS }));
+  if (init.rotated && init.previousTouchedChats?.length) {
+    scheduleBackgroundDistill(init.previousTouchedChats);
+  }
 } catch (error) {
   state.lastError = error.message;
   saveState(state);
@@ -166,7 +230,8 @@ while (!stopping) {
   try {
     const delivered = readJsonSafe(deliveredFile, { n: 0 });
     const entries = readQueueEntries(queueFile);
-    const next = entries.find((e) => e.n > (delivered.n || 0));
+    const picked = coalescePendingWakes(entries, delivered.n || 0);
+    const next = picked?.entry || null;
     if (!next) {
       await sleep(RUNNER_DEFAULTS.pollMs);
       continue;
@@ -175,8 +240,18 @@ while (!stopping) {
     // Skip ancient chat wakes (e.g. after downtime), but give friend requests up to 24h
     const maxAge = next.chat_type === 'friend_request' ? Math.max(MAX_WAKE_AGE_MS, 24 * 3600_000) : MAX_WAKE_AGE_MS;
     if (Date.now() - Number(next.at || 0) > maxAge) {
+      const ageMs = Date.now() - Number(next.at || 0);
       writeJsonAtomic(deliveredFile, { n: next.n, id: next.id, at: next.at, skipped: 'stale' });
-      console.log(JSON.stringify({ event: 'wake-skipped-stale', n: next.n, chat_type: next.chat_type || 'group', group_id: next.group_id, user_id: next.user_id, ageMs: Date.now() - Number(next.at || 0) }));
+      console.log(JSON.stringify({ event: 'wake-skipped-stale', n: next.n, chat_type: next.chat_type || 'group', group_id: next.group_id, user_id: next.user_id, ageMs }));
+      try {
+        const promptVer = computePromptVersion(AGENT_NAME, { opencodeHome: OPENCODE_HOME, workDir: WORK_DIR });
+        appendDecisionLog(decisionsFile, buildDecisionRecord({
+          entry: next,
+          agent: AGENT_NAME,
+          promptSha: promptVer.prompt_sha,
+          staleReason: `age_ms(${ageMs}>${maxAge})`,
+        }));
+      } catch { /* non-fatal */ }
       continue;
     }
 
@@ -193,12 +268,55 @@ while (!stopping) {
     const ensured = await ensureHealthySession(opencodeApi, state, sessionOpts);
     if (ensured.rotated) {
       console.log(JSON.stringify({ event: 'session-rotated', sessionId: ensured.sessionId, reason: ensured.reason, rotations: state.rotations }));
+      if (ensured.previousTouchedChats?.length) {
+        scheduleBackgroundDistill(ensured.previousTouchedChats);
+      }
     }
 
+    const now = Date.now();
     const isFreshSession = (state.turns || 0) === 0;
     const memoryText = isFreshSession && fs.existsSync(memoryFile) ? fs.readFileSync(memoryFile, 'utf8') : '';
     const stickersSummary = isFreshSession ? summarizeStickers(DEFAULT_STICKERS_DIR) : '';
-    const promptText = formatWakePrompt(next, { memoryText, stickersSummary, isFreshSession });
+
+    // Smart session-aware memory & transcript hydration for cold chats / post-rotation
+    const chatType = next.chat_type === 'private' ? 'private' : (next.chat_type === 'friend_request' ? 'friend_request' : 'group');
+    const chatId = chatType === 'private' ? String(next.user_id || '') : (chatType === 'group' ? String(next.group_id || '') : '');
+    const chatKey = wakeChatKey(next);
+    let chatMemoryCard = '';
+    let recentHistoryText = '';
+    const hydrated = shouldHydrateChat({ isFreshSession, chatType, chatKey, state, now });
+    if (hydrated && chatId) {
+      try {
+        const profile = loadMemoryProfile(dataDir, { chatType, chatId });
+        chatMemoryCard = formatMemoryCard(profile);
+        const newIds = new Set((next.new || []).map((m) => String(m?.id || '')).filter(Boolean));
+        const recalled = recallHistory(dataDir, {
+          chatType,
+          chatId,
+          limit: chatType === 'private' ? MEMORY_DEFAULTS.privateHydrateTurns : MEMORY_DEFAULTS.groupHydrateTurns,
+          maxChars: chatType === 'private' ? MEMORY_DEFAULTS.privateHydrateMaxChars : MEMORY_DEFAULTS.groupHydrateMaxChars,
+          hours: chatType === 'private' ? 72 : 12,
+          excludeIds: newIds,
+          now,
+        });
+        recentHistoryText = recalled.text || '';
+      } catch { /* non-fatal */ }
+    }
+
+    const promptText = formatWakePrompt(next, {
+      memoryText,
+      stickersSummary,
+      isFreshSession,
+      chatMemoryCard,
+      recentHistoryText,
+      now,
+    });
+    const dispatchAt = Date.now();
+    const ledgerStartOffset = fileByteSize(ledgerFile);
+    const promptVer = computePromptVersion(AGENT_NAME, { opencodeHome: OPENCODE_HOME, workDir: WORK_DIR });
+    const defaultModelStr = MODEL_CONFIG?.providerID && MODEL_CONFIG?.id
+      ? `${MODEL_CONFIG.providerID}/${MODEL_CONFIG.id}${MODEL_CONFIG.variant ? `:${MODEL_CONFIG.variant}` : ''}`
+      : null;
 
     await opencodeApi('post', `/api/session/${encodeURIComponent(ensured.sessionId)}/prompt`, {
       text: promptText,
@@ -211,19 +329,105 @@ while (!stopping) {
     state.lastWakeN = next.n;
     state.lastWakeAt = Date.now();
     state.lastError = null;
+    state.seenChatsInSession ||= {};
+    state.touchedChatsInSession ||= {};
+    if (chatKey && chatId) {
+      state.seenChatsInSession[chatKey] = { lastTurn: state.turns, lastAt: dispatchAt };
+      state.touchedChatsInSession[chatKey] = {
+        chatType,
+        chatId,
+        name: chatType === 'private' ? (next.user_name || state.touchedChatsInSession[chatKey]?.name || '') : '',
+      };
+    }
     saveState(state);
-    console.log(JSON.stringify({ event: 'wake-dispatched', n: next.n, chat_type: next.chat_type || 'group', group_id: next.group_id, user_id: next.user_id, request_id: next.request_id, reason: next.reason, sessionId: ensured.sessionId, turns: state.turns }));
+    console.log(JSON.stringify({
+      event: 'wake-dispatched',
+      n: next.n,
+      ...(picked?.mergedNs?.length > 1 ? { merged_ns: picked.mergedNs } : {}),
+      chat_type: next.chat_type || 'group',
+      group_id: next.group_id,
+      user_id: next.user_id,
+      request_id: next.request_id,
+      reason: next.reason,
+      hydrated,
+      sessionId: ensured.sessionId,
+      turns: state.turns,
+    }));
 
     // Wait for this turn to complete before picking up the next wake
     await sleep(1500);
-    await waitUntilIdle(ensured.sessionId);
+    const idleAfterTurn = await waitUntilIdle(ensured.sessionId);
+    const finishAt = Date.now();
     consecutiveErrors = 0;
+
+    // Record clean decision telemetry + capture vision image descriptions into local history (non-fatal)
+    try {
+      let assistantMeta = null;
+      let assistantMessages = [];
+      try {
+        const mRes = await opencodeApi('get', `/api/session/${encodeURIComponent(ensured.sessionId)}/message?limit=8&order=desc&type=assistant`);
+        assistantMessages = mRes?.data || [];
+        assistantMeta = extractAssistantTurnMeta(assistantMessages, { sinceAt: dispatchAt });
+      } catch { /* non-fatal */ }
+
+      if (chatId && (chatType === 'private' || chatType === 'group') && assistantMessages.length) {
+        try {
+          const captions = extractVisionCaptions(assistantMessages, { sinceAt: dispatchAt });
+          for (const cap of captions) {
+            appendHistoryCaption(dataDir, { chatType, chatId, messageId: cap.messageId, summary: cap.summary, at: cap.at });
+          }
+        } catch { /* non-fatal */ }
+      }
+
+      const ledgerSummary = summarizeLedgerTurn(ledgerFile, {
+        chatType: next.chat_type || 'group',
+        groupId: next.group_id,
+        userId: next.user_id,
+        sinceAt: dispatchAt,
+        startOffset: ledgerStartOffset,
+      });
+      let friendRecord = null;
+      if (next.chat_type === 'friend_request' && next.request_id) {
+        const store = readJsonSafe(friendRequestsFile, { requests: [] });
+        friendRecord = (store.requests || []).find((r) => r.id === next.request_id) || null;
+      }
+      const record = buildDecisionRecord({
+        entry: next,
+        now: finishAt,
+        agent: AGENT_NAME,
+        model: defaultModelStr,
+        promptSha: promptVer.prompt_sha,
+        sessionId: ensured.sessionId,
+        turn: state.turns,
+        isFreshSession,
+        contextTokens: ensured.contextTokens || state.lastContextTokens || 0,
+        elapsedMs: finishAt - dispatchAt,
+        ledgerSummary,
+        assistantMeta,
+        friendRecord,
+        turnError: idleAfterTurn ? null : 'turn_wait_timeout',
+      });
+      appendDecisionLog(decisionsFile, record);
+      console.log(JSON.stringify({
+        event: 'wake-outcome',
+        n: record.wake_n,
+        reason: record.reason,
+        outcome: record.outcome,
+        trainable: record.trainable,
+        sent: record.sent_count,
+        prompt_sha: record.prompt_sha,
+        elapsed_ms: record.elapsed_ms,
+      }));
+    } catch { /* non-fatal */ }
 
     // Refresh latest context token count right after turn completes
     try {
       const check = await ensureHealthySession(opencodeApi, state, sessionOpts);
       if (check.rotated) {
         console.log(JSON.stringify({ event: 'session-rotated-post-turn', sessionId: check.sessionId, reason: check.reason }));
+        if (check.previousTouchedChats?.length) {
+          scheduleBackgroundDistill(check.previousTouchedChats);
+        }
       }
       saveState(state);
     } catch { /* non-fatal */ }

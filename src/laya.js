@@ -61,13 +61,17 @@ export class LayaClient {
   judge(text) { return this.request(text); }
   judgeAddress(input) { return this.request(JSON.stringify(input), 'address'); }
   judgeFriendRelation(input) { return this.request(typeof input === 'string' ? input : JSON.stringify(input), 'friend'); }
+  judgeBotStyle(input) { return this.request(typeof input === 'string' ? input : JSON.stringify(input), 'bot_style'); }
   async request(text, task = 'topic') {
     if (!this.socketPath && !(this.host && this.port)) return null;
     const run = async () => {
       const started = Date.now();
       this.metrics.calls++;
       try {
-        const endpoint = task === 'address' ? '/address' : task === 'friend' ? '/friend' : '/judge';
+        const endpoint = task === 'address' ? '/address'
+          : task === 'friend' ? '/friend'
+            : task === 'bot_style' ? '/bot-style'
+              : '/judge';
         const value = await new Promise((resolve, reject) => {
         const body = JSON.stringify({ text: String(text).slice(-4000) });
         const target = this.socketPath ? { socketPath: this.socketPath } : { host: this.host, port: this.port };
@@ -90,6 +94,8 @@ export class LayaClient {
           if (!['bot', 'other', 'uncertain'].includes(value.addressed)) throw new Error('Invalid decision');
         } else if (task === 'friend') {
           if (!['related', 'uncertain', 'none'].includes(value.relation)) throw new Error('Invalid decision');
+        } else if (task === 'bot_style') {
+          if (!['obvious_bot', 'uncertain', 'human'].includes(value.style)) throw new Error('Invalid decision');
         } else if (!['ordinary', 'history', 'contentious', 'urgent'].includes(value.topic) || typeof value.candidate !== 'boolean' || !Number.isFinite(value.sensitivity)) {
           throw new Error('Invalid decision');
         }
@@ -97,6 +103,12 @@ export class LayaClient {
         this.metrics.lastLatencyMs = Date.now() - started;
         if (task === 'address') return { addressed: value.addressed };
         if (task === 'friend') return { relation: value.relation };
+        if (task === 'bot_style') {
+          return {
+            style: value.style,
+            ...(value.probabilities && typeof value.probabilities === 'object' ? { probabilities: value.probabilities } : {}),
+          };
+        }
         return { topic: value.topic, sensitivity: Math.min(3, Math.max(0, value.sensitivity)), candidate: value.candidate };
       } catch {
         this.metrics.available = false;
