@@ -30,17 +30,18 @@
    - 历史中存在真实互动且 Laya 判定 `related` → 写入 `friend_request` 唤醒队列（**永不自动通过**）；
 3. **第二阶段（Agent 主动决策）**：主会话阅读历史记录（可按需调 `onebot-call.js` 翻更多群历史），再显式执行 `node scripts/wake.js friend-decide --id <reqId> (--approve true|false | --defer true)`。
 
-### 3. 零 Prompt Cache 破坏的看图方案 + 本地表情包库
+### 3. 零 Prompt Cache 破坏的看图方案 + 语用表情包情绪系统
 长会话里直接把图片塞进主上下文会导致图片体积膨胀并频繁击穿 Prompt Cache：
 - [src/wake-images.js](src/wake-images.js) 按需将唤醒消息（及被引用消息）中的图片校验并落盘到本地临时目录（支持按工具单独走 `WAKE_IMAGE_PROXY`，不污染协议端环境）；
-- 主会话只收到纯文本路径 `[图:/path/to/image.jpg]`，按需调用一次性 [agents/vision.md](agents/vision.md) 子代理识图并返回 1～3 句中文描述——**主会话永远不进图片字节**；
-- [src/stickers.js](src/stickers.js) + [scripts/stickers.js](scripts/stickers.js) 支持把好玩的群聊动画表情按 SHA-256 去重收藏到本地，发消息时只需传 `"sticker": "表情名"` 即可复用。
+- 主会话只收到纯文本路径 `[图:/path/to/image.jpg]`，按需调用一次性 [agents/vision.md](agents/vision.md) 子代理识图并返回 1～3 句中文描述（遇到泛用表情包时附带推荐情绪族、烈度与用法）——**主会话永远不进图片字节**；
+- [src/stickers.js](src/stickers.js) + [scripts/stickers.js](scripts/stickers.js) 将表情包按 **8 大情绪族 + 烈度（轻/中/高）+ 潜台词用法（`usage`）** 组织为紧凑情绪面板（支持 `stickers.js enrich` 一键批量补标、按情绪/烈度检索）；
+- [src/outbox.js](src/outbox.js) 支持 **0 字纯表情包以图代字**、`stickers` **2～3 连表情包情绪转折**（如 `开心/震惊 → 狂暴/上头 → 冷静收场`）与 `sticker_position: "before"|"after"` 图文混排。
 
-### 4. 三层跨会话记忆 + 有界滚动会话 + 连发合并
-[src/memory.js](src/memory.js) + [scripts/memory.js](scripts/memory.js) + [scripts/wake-runner.js](scripts/wake-runner.js) + [src/wake-runner.js](src/wake-runner.js) 解决长对话轮转后“瞬间失忆”和逐句割裂回复的问题：
+### 4. 三层跨会话记忆 + 真人语料去 Bot 群风蒸馏 + 连发合并
+[src/memory.js](src/memory.js) + [src/style-distill.js](src/style-distill.js) + [scripts/wake-runner.js](scripts/wake-runner.js) + [src/wake-runner.js](src/wake-runner.js) 解决长对话轮转后“瞬间失忆”、逐句割裂回复及多群“AI 味太重”的问题：
 - **第 1 层（无损本地对话流 + 看图摘要回写）**：按群/私聊分别追加写入 `data/wake/history/{private,group}-<id>.jsonl`，并在每轮结束后自动提取 `vision` 子代理的图片描述写回历史；90 秒内同人连续多气泡自动折叠为紧凑轮次；
-- **第 2 层（分好友/分群结构化长期记忆 + 后台自动蒸馏）**：会话达到阈值（默认 `42k tokens` / `30` 轮）轮转时，后台非阻塞调用无工具纯 JSON 整理器，把近期对话提炼进 `data/wake/memory/{users,groups}/<id>.json`（带防注入过滤、去重与条目上限保护）；
-- **第 3 层（冷会话自动热恢复 + 毫秒级本地回忆 CLI）**：新会话、首次触达某聊天或间隔较久时，自动注入该会话的长期记忆卡 + 近期紧凑对话；同时提供 `node scripts/memory.js recall / remember / forget / backfill / distill` 按需检索；
+- **第 2 层（分好友/分群结构化长期记忆 + 按群去 Bot 群风卡 `vibe`）**：会话轮转时后台非阻塞整理 `data/wake/memory/{users,groups}/<id>.json`（防注入、去重、条目上限）；群聊还支持通过 [src/style-distill.js](src/style-distill.js) **剔除群内其他 Bot 账号与噪音后**提纯真人说话节奏、常用安全梗与避坑项（24h 冷却 + 人工锁定防覆盖），并提供 `scripts/style-distill.js analyze / group / persona` 对比主人/纯真人/机器人语料差距；
+- **第 3 层（冷会话自动热恢复 + 毫秒级本地回忆 CLI）**：新会话、首次触达某聊天或间隔较久时，自动注入该会话的长期记忆与群风卡 + 近期紧凑对话；同时提供 `node scripts/memory.js recall / remember / forget / backfill / distill / vibe` 按需操作；
 - **同会话连发合并（`coalescePendingWakes`）**：自动合并队列头部连续同一聊天的多条待处理唤醒，让 Agent 一次理解完整上下文再统一回应；
 - **干净决策打点（`decisions.jsonl`）**：[src/decision-log.js](src/decision-log.js) 为每次唤醒记录 `prompt_sha`、Laya 原始输入输出、真实发信结果与错误状态，自动标记 `trainable: false` 排除上游报错/超时噪声，便于后续微调本地 Laya 模型。
 
@@ -79,12 +80,13 @@ flowchart LR
 ├── scripts/
 │   ├── wake.js                 # 核心守护进程 + CLI（serve/wait/peek/send/status/friends/friend-decide/strike/bot-style/bot-mark）
 │   ├── wake-runner.js          # OpenCode 有界滚动会话执行器（含热恢复、后台记忆蒸馏、decisions.jsonl）
-│   ├── memory.js               # 本地历史检索与长期记忆 CLI（recall / remember / forget / show / list / backfill / distill）
+│   ├── memory.js               # 本地历史检索、长期记忆与群风 CLI（recall / remember / forget / show / list / backfill / distill / vibe）
+│   ├── style-distill.js        # 真人语料去 Bot 提纯、群风蒸馏与风格差距分析 CLI（analyze / group / persona）
 │   ├── wake-relay.js           # 可选：宿主机 Unix Socket 发信中继
 │   ├── laya-tcp-bridge.js      # 可选：Laya Unix Socket -> TCP 桥接
 │   ├── sandbox-model-proxy.js  # 可选：模型 API 白名单代理（支持定向 HTTP CONNECT 代理）
 │   ├── onebot-call.js          # 通用 OneBot v11 动作调用 CLI
-│   ├── stickers.js             # 本地表情包库 CLI（list / save / remove）
+│   ├── stickers.js             # 语用表情包情绪库 CLI（list / save / meta / enrich / remove）
 │   └── lookup.js               # 可选：联网/社交趋势查询小工具（OpenAI 兼容接口）
 ├── services/
 │   ├── laya_server.py          # 本地 Laya CPU 推理服务（/judge, /address, /friend, /bot-style, /health）

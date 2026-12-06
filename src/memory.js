@@ -429,7 +429,9 @@ export function loadMemoryProfile(dataDir, { chatType, chatId }) {
     name: '',
     updatedAt: 0,
     lastDistilledAt: 0,
+    lastVibeDistilledAt: 0,
     summary: '',
+    vibe: null,
     facts: [],
   };
   if (!file) return fallback;
@@ -440,6 +442,8 @@ export function loadMemoryProfile(dataDir, { chatType, chatId }) {
     ...loaded,
     chat_type: type,
     id,
+    lastVibeDistilledAt: Number(loaded.lastVibeDistilledAt) || 0,
+    vibe: loaded.vibe && typeof loaded.vibe === 'object' ? loaded.vibe : null,
     facts: Array.isArray(loaded.facts) ? loaded.facts.filter((f) => f && f.text) : [],
   };
 }
@@ -532,21 +536,52 @@ export function listMemoryProfiles(dataDir) {
   return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
-export function formatMemoryCard(profile, { maxChars = 900 } = {}) {
+export function formatVibeLines(vibe) {
+  if (!vibe || typeof vibe !== 'object') return [];
+  const lines = [];
+  const tone = String(vibe.tone || '').trim();
+  const slang = Array.isArray(vibe.slang) ? vibe.slang.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  const habits = Array.isArray(vibe.habits) ? vibe.habits.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  const avoid = Array.isArray(vibe.avoid) ? vibe.avoid.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  if (tone) lines.push(`群风/节奏: ${tone}`);
+  if (slang.length) lines.push(`群常用梗: ${slang.join('、')}`);
+  if (habits.length) lines.push(`入乡随俗: ${habits.join('；')}`);
+  if (avoid.length) lines.push(`避坑: ${avoid.join('；')}`);
+  return lines;
+}
+
+export function formatMemoryCard(profile, { maxChars = 1100 } = {}) {
   if (!profile) return '';
   const summary = String(profile.summary || '').trim();
+  const vibeLines = profile.chat_type === 'group' ? formatVibeLines(profile.vibe) : [];
   const facts = Array.isArray(profile.facts) ? profile.facts : [];
-  if (!summary && !facts.length) return '';
-  const lines = [];
-  if (summary) lines.push(`画像/关系: ${summary}`);
-  for (const f of facts) {
-    lines.push(`- (${f.id}) ${f.text}`);
+  if (!summary && !vibeLines.length && !facts.length) return '';
+  const headerLines = [];
+  if (summary) headerLines.push(`画像/关系: ${summary}`);
+  headerLines.push(...vibeLines);
+
+  const factLines = facts.map((f) => `- (${f.id}) ${f.text}`);
+  if (maxChars <= 0) {
+    return [...headerLines, ...factLines].join('\n');
   }
-  let text = lines.join('\n');
-  if (maxChars > 0 && text.length > maxChars) {
-    text = `${text.slice(0, maxChars - 1)}…`;
+
+  let header = headerLines.join('\n');
+  if (header.length > maxChars) return `${header.slice(0, maxChars - 1)}…`;
+  const remaining = maxChars - header.length - (header && factLines.length ? 1 : 0);
+  if (!factLines.length || remaining <= 12) return header;
+
+  const keptFacts = [];
+  let used = 0;
+  for (let i = factLines.length - 1; i >= 0; i--) {
+    const line = factLines[i];
+    const cost = line.length + (keptFacts.length ? 1 : 0);
+    if (used + cost > remaining) continue;
+    keptFacts.push(line);
+    used += cost;
   }
-  return text;
+  keptFacts.reverse();
+  const all = header ? [header, ...keptFacts] : keptFacts;
+  return all.join('\n');
 }
 
 /**

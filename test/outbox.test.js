@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { sendGroupText, parseTextSegments } from '../src/outbox.js';
-import { saveSticker, findSticker, removeSticker } from '../src/stickers.js';
+import {
+  saveSticker,
+  findSticker,
+  removeSticker,
+  updateStickerMeta,
+  summarizeStickers,
+  enrichStickersWithLLM,
+} from '../src/stickers.js';
 
 function tempLedger() {
   const directory = fs.mkdtempSync(path.join(process.env.OPENCODE_TMPDIR || os.tmpdir(), 'snowluma-outbox-'));
@@ -232,6 +239,104 @@ test('private messages send via send_private_msg with multi-bubble, quote check,
     const again = await sendGroupText(input, { client, ledgerFile, sleep: async () => {} });
     assert.equal(again.duplicate, true);
     assert.equal(client.calls.filter((c) => c.action === 'send_private_msg').length, 2);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('multi-sticker emotional combo, sticker_position before, pragmatic palette, and LLM enrich work cleanly', async () => {
+  const { directory, ledgerFile, stickersDir } = tempLedger();
+  try {
+    const png1 = Buffer.concat([TINY_PNG, Buffer.from('a')]);
+    const png2 = Buffer.concat([TINY_PNG, Buffer.from('b')]);
+    const png3 = Buffer.concat([TINY_PNG, Buffer.from('c')]);
+    const p1 = path.join(directory, 'happy.png');
+    const p2 = path.join(directory, 'berserk.png');
+    const p3 = path.join(directory, 'calm.png');
+    fs.writeFileSync(p1, png1);
+    fs.writeFileSync(p2, png2);
+    fs.writeFileSync(p3, png3);
+
+    saveSticker({ srcPath: p1, name: '乐开花蛙', mood: 'happy', intensity: 2, usage: '分享乐子开头', dir: stickersDir });
+    saveSticker({ srcPath: p2, name: '开启狂暴模式', mood: 'berserk', intensity: 3, usage: '被气笑但无恶意', dir: stickersDir });
+    saveSticker({ srcPath: p3, name: '开启冷静模式', mood: 'calm', intensity: 1, usage: '乌龙或看开秒切冷静', dir: stickersDir });
+
+    const palette = summarizeStickers(stickersDir);
+    assert.match(palette, /\[冷静\/乌龙\/看开\].*开启冷静模式\(轻·乌龙或看开秒切冷静\)/);
+    assert.match(palette, /\[气笑\/狂暴\/崩溃\].*开启狂暴模式\(高·被气笑但无恶意\)/);
+    assert.match(palette, /\[开心\/得意\/干饭\].*乐开花蛙\(中·分享乐子开头\)/);
+
+    const upd = updateStickerMeta('开启冷静模式', { usage: '发现我也不会瞬间冷静' }, stickersDir);
+    assert.equal(upd.updated, true);
+    assert.equal(upd.item.usage, '发现我也不会瞬间冷静');
+
+    const client = fakeClient({ known: [12345] });
+    const delays = [];
+    const combo = await sendGroupText(
+      {
+        group_id: '300001',
+        key: 'k-combo-3',
+        stickers: ['乐开花蛙', '开启狂暴模式', '开启冷静模式'],
+        reply_to: '12345',
+      },
+      { client, ledgerFile, stickersDir, sleep: async (ms) => { delays.push(ms); }, random: () => 0.5 },
+    );
+    assert.equal(combo.status, 'sent');
+    assert.deepEqual(combo.stickers, ['乐开花蛙', '开启狂暴模式', '开启冷静模式']);
+    assert.equal(combo.texts.length, 0);
+    assert.equal(delays.length, 2);
+    const sends = client.calls.filter((c) => c.action === 'send_group_msg');
+    assert.equal(sends.length, 3);
+    assert.equal(sends[0].params.message[0].type, 'reply');
+    assert.equal(sends[0].params.message[1].type, 'image');
+    assert.equal(sends[1].params.message[0].type, 'image');
+    assert.equal(sends[2].params.message[0].type, 'image');
+
+    const beforeClient = fakeClient();
+    await sendGroupText(
+      {
+        group_id: '300001',
+        key: 'k-before',
+        text: '算了我也不会',
+        sticker: '开启冷静模式',
+        sticker_position: 'before',
+      },
+      { client: beforeClient, ledgerFile, stickersDir, sleep: async () => {} },
+    );
+    assert.equal(beforeClient.calls[0].params.message[0].type, 'image');
+    assert.equal(beforeClient.calls[1].params.message[0].type, 'text');
+
+    await assert.rejects(
+      sendGroupText({ group_id: '300001', key: 'k-4', stickers: ['乐开花蛙', '开启狂暴模式', '开启冷静模式', '乐开花蛙'] }, { client, ledgerFile, stickersDir }),
+      /1 to 3/,
+    );
+    await assert.rejects(
+      sendGroupText({ group_id: '300001', key: 'k-both-st', sticker: '乐开花蛙', stickers: ['开启冷静模式'] }, { client, ledgerFile, stickersDir }),
+      /not both/,
+    );
+
+    const enrichRes = await enrichStickersWithLLM({
+      dir: stickersDir,
+      provider: { baseUrl: 'http://127.0.0.1:9999/v1', apiKey: 'test' },
+      model: 'test-model',
+      force: true,
+      fetchImpl: async () => ({
+        ok: true,
+        async json() {
+          return {
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  '开启狂暴模式': { mood: 'berserk', intensity: 3, usage: '气笑上头不带恶意' },
+                }),
+              },
+            }],
+          };
+        },
+      }),
+    });
+    assert.equal(enrichRes.updated, 1);
+    assert.equal(findSticker('开启狂暴模式', stickersDir).usage, '气笑上头不带恶意');
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

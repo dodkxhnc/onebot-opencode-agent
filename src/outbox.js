@@ -79,16 +79,34 @@ export function validateOutgoing(input, { stickersDir = DEFAULT_STICKERS_DIR } =
     texts = [text];
   }
 
-  let stickerInfo = null;
-  if (input?.sticker != null && String(input.sticker).trim()) {
-    const found = findSticker(String(input.sticker), stickersDir);
-    if (!found) throw new Error(`Sticker "${input.sticker}" not found`);
-    const filePath = path.join(stickersDir, found.file);
-    if (!fs.existsSync(filePath)) throw new Error(`Sticker file missing: ${found.file}`);
-    stickerInfo = { ...found, filePath };
+  const hasSingleSticker = input?.sticker != null && String(input.sticker).trim() !== '';
+  const hasMultiStickers = Array.isArray(input?.stickers);
+  if (hasSingleSticker && hasMultiStickers) {
+    throw new Error('Specify either sticker or stickers, not both');
   }
 
-  if (!texts.length && !stickerInfo) {
+  const stickerNames = hasMultiStickers
+    ? input.stickers.map((s) => String(s ?? '').trim())
+    : (hasSingleSticker ? [String(input.sticker).trim()] : []);
+
+  if (hasMultiStickers && (stickerNames.length < 1 || stickerNames.length > 3)) {
+    throw new Error('stickers must contain 1 to 3 stickers');
+  }
+
+  const stickers = [];
+  for (const name of stickerNames) {
+    if (!name) throw new Error('Invalid sticker name');
+    const found = findSticker(name, stickersDir);
+    if (!found) throw new Error(`Sticker "${name}" not found`);
+    const filePath = path.join(stickersDir, found.file);
+    if (!fs.existsSync(filePath)) throw new Error(`Sticker file missing: ${found.file}`);
+    stickers.push({ ...found, filePath });
+  }
+
+  const stickerPosition = input?.sticker_position === 'before' ? 'before' : 'after';
+  const stickerInfo = stickers[0] || null;
+
+  if (!texts.length && !stickers.length) {
     throw new Error('Invalid text');
   }
 
@@ -99,6 +117,8 @@ export function validateOutgoing(input, { stickersDir = DEFAULT_STICKERS_DIR } =
     text: texts[0] || (stickerInfo ? `[表情:${stickerInfo.name}]` : ''),
     texts,
     sticker: stickerInfo,
+    stickers,
+    stickerPosition,
     key,
     replyTo: input?.reply_to != null ? String(input.reply_to) : undefined,
   };
@@ -112,7 +132,7 @@ export async function sendGroupText(input, {
   random = Math.random,
   stickersDir = DEFAULT_STICKERS_DIR,
 }) {
-  const { chatType, groupId, userId, texts, sticker, key, replyTo } = validateOutgoing(input, { stickersDir });
+  const { chatType, groupId, userId, texts, sticker, stickers, stickerPosition, key, replyTo } = validateOutgoing(input, { stickersDir });
   const targetMeta = chatType === 'private'
     ? { chat_type: 'private', user_id: userId }
     : { group_id: groupId };
@@ -133,20 +153,23 @@ export async function sendGroupText(input, {
     }
   }
 
-  const parts = texts.map((text) => ({
+  const textParts = texts.map((text) => ({
     kind: 'text',
     text,
     segments: parseTextSegments(text),
   }));
-  if (sticker) {
-    const b64 = fs.readFileSync(sticker.filePath).toString('base64');
-    parts.push({
+  const stickerParts = stickers.map((st) => {
+    const b64 = fs.readFileSync(st.filePath).toString('base64');
+    return {
       kind: 'sticker',
-      text: `[表情:${sticker.name}]`,
-      stickerName: sticker.name,
-      segments: [{ type: 'image', data: { file: `base64://${b64}`, summary: `[${sticker.name}]` } }],
-    });
-  }
+      text: `[表情:${st.name}]`,
+      stickerName: st.name,
+      segments: [{ type: 'image', data: { file: `base64://${b64}`, summary: `[${st.name}]` } }],
+    };
+  });
+  const parts = stickerPosition === 'before'
+    ? [...stickerParts, ...textParts]
+    : [...textParts, ...stickerParts];
 
   if (parts.length === 1) {
     const part = parts[0];
@@ -219,7 +242,8 @@ export async function sendGroupText(input, {
     message_ids: results.map((r) => r.message_id),
     at: Date.now(),
     texts,
-    ...(sticker ? { sticker: sticker.name } : {}),
+    ...(stickers.length === 1 ? { sticker: stickers[0].name } : {}),
+    ...(stickers.length > 0 ? { stickers: stickers.map((s) => s.name) } : {}),
     ...(replyTo ? { reply_to: replyTo } : {}),
   };
   fs.appendFileSync(ledgerFile, `${JSON.stringify(receipt)}\n`, { mode: 0o640 });

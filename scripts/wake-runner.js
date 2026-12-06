@@ -31,6 +31,7 @@ import {
   appendHistoryCaption,
   distillChatMemory,
 } from '../src/memory.js';
+import { distillGroupVibe } from '../src/style-distill.js';
 import { readOpenCodeProviderByName } from '../src/config.js';
 import { DEFAULT_STICKERS_DIR, summarizeStickers } from '../src/stickers.js';
 
@@ -177,6 +178,16 @@ async function waitUntilIdle(sessionId, timeoutMs = RUNNER_DEFAULTS.turnWaitTime
   return false;
 }
 
+const VIBE_DISTILL_ENABLED = process.env.GROUP_VIBE_DISTILL_ENABLED !== '0';
+
+function readOwnerIdsForDistill() {
+  if (process.env.WAKE_OWNER_IDS) {
+    return process.env.WAKE_OWNER_IDS.split(/[\s,]+/).filter(Boolean);
+  }
+  const policy = readJsonSafe(path.join(dataDir, 'policy.json'), null);
+  return Array.isArray(policy?.private?.ownerIds) ? policy.private.ownerIds.map(String).filter(Boolean) : [];
+}
+
 let distillQueue = Promise.resolve();
 function scheduleBackgroundDistill(chats) {
   if (!DISTILL_ENABLED || !DISTILL_PROVIDER || !DISTILL_MODEL || !Array.isArray(chats) || !chats.length) return;
@@ -185,6 +196,7 @@ function scheduleBackgroundDistill(chats) {
     let provider = null;
     try { provider = readOpenCodeProviderByName(DISTILL_PROVIDER); } catch { provider = null; }
     if (!provider) return;
+    const ownerIds = readOwnerIdsForDistill();
     for (const chat of ordered) {
       if (stopping) break;
       try {
@@ -201,6 +213,23 @@ function scheduleBackgroundDistill(chats) {
         }
       } catch (err) {
         console.error(JSON.stringify({ event: 'memory-distill-error', chat: `${chat.chatType}:${chat.chatId}`, error: err.message }));
+      }
+      if (VIBE_DISTILL_ENABLED && chat.chatType === 'group' && !stopping) {
+        try {
+          const vres = await distillGroupVibe({
+            dataDir,
+            chatId: chat.chatId,
+            chatName: chat.name || '',
+            ownerIds,
+            provider,
+            model: DISTILL_MODEL,
+          });
+          if (vres.updated) {
+            console.log(JSON.stringify({ event: 'group-vibe-distilled', chat: vres.chat, stats: vres.stats, tone: vres.vibe?.tone }));
+          }
+        } catch (err) {
+          console.error(JSON.stringify({ event: 'group-vibe-distill-error', chat: `group:${chat.chatId}`, error: err.message }));
+        }
       }
     }
   }).catch(() => {});
@@ -276,7 +305,7 @@ while (!stopping) {
     const now = Date.now();
     const isFreshSession = (state.turns || 0) === 0;
     const memoryText = isFreshSession && fs.existsSync(memoryFile) ? fs.readFileSync(memoryFile, 'utf8') : '';
-    const stickersSummary = isFreshSession ? summarizeStickers(DEFAULT_STICKERS_DIR) : '';
+    const stickersSummary = isFreshSession ? summarizeStickers(DEFAULT_STICKERS_DIR, 60, { maxChars: 2100 }) : '';
 
     // Smart session-aware memory & transcript hydration for cold chats / post-rotation
     const chatType = next.chat_type === 'private' ? 'private' : (next.chat_type === 'friend_request' ? 'friend_request' : 'group');
@@ -288,7 +317,7 @@ while (!stopping) {
     if (hydrated && chatId) {
       try {
         const profile = loadMemoryProfile(dataDir, { chatType, chatId });
-        chatMemoryCard = formatMemoryCard(profile);
+        chatMemoryCard = formatMemoryCard(profile, { maxChars: chatType === 'group' ? 1100 : 1000 });
         const newIds = new Set((next.new || []).map((m) => String(m?.id || '')).filter(Boolean));
         const recalled = recallHistory(dataDir, {
           chatType,

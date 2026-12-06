@@ -9,9 +9,11 @@ import {
   removeMemoryFact,
   listMemoryProfiles,
   formatMemoryCard,
+  formatVibeLines,
   backfillHistoryFromLogs,
   distillChatMemory,
 } from '../src/memory.js';
+import { STYLE_DISTILL_DEFAULTS, distillGroupVibe } from '../src/style-distill.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const dataDir = path.resolve(process.env.WAKE_DATA_DIR || path.join(root, 'data/wake'));
@@ -157,8 +159,73 @@ if (command === 'list') {
     process.exit(0);
   }
   for (const p of profiles) {
-    console.log(`- ${p.chat_type}:${p.id}${p.name ? ` (${p.name})` : ''} | facts=${p.facts.length} | ${p.summary || '(无摘要)'}`);
+    const vibeTag = p.chat_type === 'group' && p.vibe?.tone ? ' | vibe=yes' : '';
+    console.log(`- ${p.chat_type}:${p.id}${p.name ? ` (${p.name})` : ''} | facts=${p.facts.length}${vibeTag} | ${p.summary || '(无摘要)'}`);
   }
+  process.exit(0);
+}
+
+if (command === 'vibe') {
+  const target = parseTarget(rest);
+  const all = takeBool(rest, ['--all']);
+  const doDistill = takeBool(rest, ['--distill']);
+  const force = takeBool(rest, ['--force']);
+  const asJson = takeBool(rest, ['--json']);
+
+  if (!doDistill) {
+    if (!target || target.chatType !== 'group') {
+      console.error('usage: node scripts/memory.js vibe --group <gid> [--json] | --distill (--group <gid> | --all) [--force]');
+      process.exit(2);
+    }
+    const profile = loadMemoryProfile(dataDir, target);
+    if (asJson) {
+      console.log(JSON.stringify(profile.vibe || null, null, 2));
+    } else {
+      const lines = formatVibeLines(profile.vibe);
+      console.log(lines.length ? lines.join('\n') : '(暂无群风小卡)');
+    }
+    process.exit(0);
+  }
+
+  const model = takeFlag(rest, ['--model'], process.env.MEMORY_DISTILL_MODEL || process.env.RUNNER_MODEL_ID || STYLE_DISTILL_DEFAULTS.distillModel);
+  const providerName = takeFlag(rest, ['--provider'], process.env.MEMORY_DISTILL_PROVIDER || process.env.RUNNER_MODEL_PROVIDER || '');
+  const provider = readOpenCodeProviderByName(providerName);
+  if (!provider || !model) {
+    console.error(JSON.stringify({ error: `Provider "${providerName}" or model "${model}" not configured` }));
+    process.exit(1);
+  }
+  let ownerIds = [];
+  if (process.env.WAKE_OWNER_IDS) {
+    ownerIds = process.env.WAKE_OWNER_IDS.split(/[\s,]+/).filter(Boolean);
+  } else {
+    try {
+      const pol = JSON.parse(fs.readFileSync(path.join(dataDir, 'policy.json'), 'utf8'));
+      if (Array.isArray(pol?.private?.ownerIds)) ownerIds = pol.private.ownerIds.map(String).filter(Boolean);
+    } catch { /* ignore */ }
+  }
+
+  const groupIds = [];
+  if (target?.chatType === 'group') {
+    groupIds.push(target.chatId);
+  } else if (all) {
+    const histDir = path.join(dataDir, 'history');
+    try {
+      for (const f of fs.readdirSync(histDir).sort()) {
+        const m = /^group-([a-zA-Z0-9_-]+)\.jsonl$/.exec(f);
+        if (m) groupIds.push(m[1]);
+      }
+    } catch { /* empty */ }
+  } else {
+    console.error('usage: node scripts/memory.js vibe --distill (--group <gid> | --all) [--force]');
+    process.exit(2);
+  }
+
+  const results = [];
+  for (const gid of groupIds) {
+    const r = await distillGroupVibe({ dataDir, chatId: gid, ownerIds, provider, model, force });
+    results.push({ group_id: gid, ...r });
+  }
+  console.log(JSON.stringify(results.length === 1 ? results[0] : results, null, 2));
   process.exit(0);
 }
 
@@ -215,5 +282,6 @@ console.log([
   '  list     [--json]',
   '  backfill',
   '  distill  (--user <qq> | --group <gid> | --all) [--force]',
+  '  vibe     --group <gid> [--json] | --distill (--group <gid> | --all) [--force]',
 ].join('\n'));
 process.exit(command === 'help' || command === '--help' ? 0 : 2);

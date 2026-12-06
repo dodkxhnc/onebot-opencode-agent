@@ -271,3 +271,26 @@ test('distillChatMemory parses JSON, rejects injected facts, and updates lastDis
   assert.equal(skipped.updated, false);
   assert.match(skipped.skippedReason, /too_few_new/);
 });
+
+test('formatMemoryCard preserves group vibe alongside newest facts under tight maxChars', () => {
+  const card = formatMemoryCard({
+    chat_type: 'group',
+    id: '300001',
+    summary: '日常闲聊测试群',
+    vibe: {
+      tone: '短句为主，少逗号',
+      slang: ['笑死', '摸鱼'],
+      habits: ['直接接半句'],
+      avoid: ['别用直角引号'],
+    },
+    facts: [
+      { id: 'f1', text: '很早以前的旧事实条目，用来测试被裁剪掉的长度占位符啊啊啊' },
+      { id: 'f2', text: '12-05 最新约定：大家爱聊美食' },
+    ],
+  }, { maxChars: 95 });
+  assert.match(card, /群风\/节奏: 短句为主/);
+  assert.match(card, /群常用梗: 笑死、摸鱼/);
+  assert.match(card, /最新约定/);
+  assert.doesNotMatch(card, /很早以前/);
+  assert.ok(card.length <= 95);
+});
