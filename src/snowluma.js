@@ -12,7 +12,7 @@ export class SnowLumaClient extends EventEmitter {
     this.closed = false;
   }
 
-  async call(action, params = {}) {
+  async call(action, params = {}, { timeoutMs = 30_000 } = {}) {
     if (!/^[a-zA-Z0-9_.]+$/.test(action)) throw new Error('Invalid OneBot action');
     this.token = this.tokenProvider?.('http') || this.token;
     const response = await fetch(new URL(action.replace(/^\//, ''), this.httpUrl), {
@@ -22,7 +22,7 @@ export class SnowLumaClient extends EventEmitter {
         ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
       },
       body: JSON.stringify(params),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeoutMs),
       redirect: 'error',
     });
     if (!response.ok) throw new Error(`SnowLuma ${action} returned HTTP ${response.status}`);

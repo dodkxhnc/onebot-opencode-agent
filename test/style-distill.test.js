@@ -25,13 +25,16 @@ function tmpDir() {
 test('classifySpeakers separates neighboring AI bots from humans without false-flagging human owners', () => {
   const msgs = [
     // Official bot
-    { user_id: '2854196310', name: 'Q群管家', self: false, text: '欢迎新人入群！' },
-    // Declared bot with owner QQ in name
-    { user_id: '900001', name: '小团（主人100002）', self: false, text: '一个群一套记法，脑子会自己乱线的，下次手滑别赖我嘴快。' },
+    { user_id: '900006', name: 'Q群管家', self: false, text: '欢迎新人入群！' },
+    // Declared bot with owner QQ in name (with or without colon)
+    { user_id: '900001', name: '示例Bot（主人100002）', self: false, text: '这周的活动安排已经更新' },
+    { user_id: '900004', name: '另一个Bot(主人：10003)', self: false, text: '今天需要更新系统' },
+    // Bot leaking chain-of-thought prompt scaffold
+    { user_id: '900005', name: '测试账号', self: false, text: '【我需要回复什么：顺一句就行】【我为什么想回复：我被点名了】' },
     // RP bracket bot
     ...Array.from({ length: 6 }, (_, i) => ({
       user_id: '900002',
-      name: '小糖Bot',
+      name: '任务Bot',
       self: false,
       text: `（一边扒饭一边看）这个梗挺好玩，下次记得叫我第${i}次`,
     })),
@@ -66,10 +69,12 @@ test('classifySpeakers separates neighboring AI bots from humans without false-f
   ];
 
   const { botIds, humanIds } = classifySpeakers(msgs, { ownerIds: ['100001'] });
-  assert.equal(botIds.has('2854196310'), true);
+  assert.equal(botIds.has('900006'), true);
   assert.equal(botIds.has('900001'), true);
   assert.equal(botIds.has('900002'), true);
   assert.equal(botIds.has('900003'), true);
+  assert.equal(botIds.has('900004'), true);
+  assert.equal(botIds.has('900005'), true);
 
   assert.equal(humanIds.has('100002'), true);
   assert.equal(humanIds.has('100003'), true);
@@ -94,7 +99,7 @@ test('filterCleanCasualMessages drops commands, pastes, injections, and unsafe/v
 });
 
 test('computeStyleMetrics reports accurate length, punctuation, and burst stats', () => {
-  const t0 = 1796000000000;
+  const t0 = 1_800_000_000_000;
   const msgs = [
     { user_id: '1', _chat: 'g1', at: t0, text: '没看到' },
     { user_id: '1', _chat: 'g1', at: t0 + 8000, text: '在讲啥' },
@@ -126,7 +131,7 @@ test('sanitizeVibe filters unsafe or injection items and respects caps', () => {
 
 test('distillGroupVibe filters bots, saves vibe without clobbering facts, respects manual lock, and renders in memory card', async () => {
   const dir = tmpDir();
-  const baseAt = 1796000000000;
+  const baseAt = 1_800_000_000_000;
 
   const humanTexts = [
     '在讲啥', '没看到', '笑死我了', '真的假的', '算了不搞了',
@@ -230,4 +235,50 @@ test('distillGroupVibe filters bots, saves vibe without clobbering facts, respec
   });
   assert.equal(locked.updated, false);
   assert.equal(locked.skippedReason, 'manual_vibe_locked');
+});
+
+test('distillGroupVibe skips bot-heavy arena groups and clears stale auto vibe without touching facts', async () => {
+  const dir = tmpDir();
+  const baseAt = 1_800_000_000_000;
+
+  // 10 human messages + 20 bot messages (67% bot share > 45% cap)
+  for (let i = 0; i < 10; i++) {
+    appendHistoryMessage(dir, {
+      chatType: 'group',
+      chatId: '999999',
+      message: { at: baseAt + i * 3000, id: `h${i}`, user_id: String(100 + (i % 3)), name: `群友${i % 3}`, self: false, text: `日常聊天${i}` },
+    });
+  }
+  for (let i = 0; i < 20; i++) {
+    appendHistoryMessage(dir, {
+      chatType: 'group',
+      chatId: '999999',
+      message: { at: baseAt + 50_000 + i * 3000, id: `b${i}`, user_id: '888001', name: '示例Bot(主人：10004)', self: false, text: `机器人口癖第${i}条` },
+    });
+  }
+
+  addMemoryFact(dir, { chatType: 'group', chatId: '999999', name: '混战群', text: '群里爱聊吃饭', source: 'manual' });
+  const before = loadMemoryProfile(dir, { chatType: 'group', chatId: '999999' });
+  before.vibe = { tone: '受机器人影响的群风', slang: ['机器人口癖'], habits: ['不打标点'], avoid: [], source: 'auto', updatedAt: baseAt };
+  saveMemoryProfile(dir, before);
+
+  let fetchCalled = false;
+  const res = await distillGroupVibe({
+    dataDir: dir,
+    chatId: '999999',
+    provider: { baseUrl: 'http://127.0.0.1:9999/v1', apiKey: 'test-key' },
+    force: true,
+    fetchImpl: async () => { fetchCalled = true; throw new Error('should not call LLM'); },
+    now: baseAt + 100_000,
+  });
+
+  assert.equal(fetchCalled, false);
+  assert.equal(res.updated, false);
+  assert.equal(res.clearedStaleAutoVibe, true);
+  assert.match(res.skippedReason, /^bot_heavy_group/);
+
+  const after = loadMemoryProfile(dir, { chatType: 'group', chatId: '999999' });
+  assert.equal(after.vibe, null);
+  assert.equal(after.facts.length, 1);
+  assert.equal(after.facts[0].text, '群里爱聊吃饭');
 });

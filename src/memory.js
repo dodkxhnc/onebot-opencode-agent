@@ -107,6 +107,7 @@ export function appendHistoryMessage(dataDir, { chatType, chatId, message }) {
     self: Boolean(message.self),
     text,
     kinds,
+    ...(message.notice_type ? { notice_type: message.notice_type } : {}),
     ...(message.replyTo != null && String(message.replyTo) !== '' ? { replyTo: String(message.replyTo) } : {}),
   };
   appendJsonlLine(file, record);
@@ -255,6 +256,7 @@ export function compactHistoryTurns(messages, {
     const who = self ? '我' : (String(m.name || '').trim() || (userId ? `用户${userId}` : '?'));
     const prev = turns.at(-1);
     const sameSpeaker = prev
+      && !m.notice_type && !prev.notice_type
       && prev.self === self
       && (self || (userId && prev.user_id === userId) || (!userId && prev.who === who));
     const withinWindow = prev && Math.abs(at - prev.lastAt) <= mergeWindowMs;
@@ -270,6 +272,7 @@ export function compactHistoryTurns(messages, {
         self,
         user_id: userId,
         who,
+        notice_type: m.notice_type,
         parts: [body],
         ids: m.id ? [String(m.id)] : [],
       });
@@ -636,6 +639,7 @@ export function backfillHistoryFromLogs(dataDir, {
         self: Boolean(m.self),
         text,
         kinds,
+        ...(m.notice_type ? { notice_type: m.notice_type } : {}),
         ...(m.replyTo != null && String(m.replyTo) !== '' ? { replyTo: String(m.replyTo) } : {}),
       });
     }
@@ -751,7 +755,7 @@ export async function distillChatMemory({
   if (!provider?.baseUrl || !provider?.apiKey || !model) return { updated: false, skippedReason: !model ? 'no_model' : 'no_provider' };
 
   const profile = loadMemoryProfile(dataDir, { chatType: type, chatId: id });
-  const history = loadChatHistory(dataDir, { chatType: type, chatId: id, maxLines: 2000 });
+  const history = loadChatHistory(dataDir, { chatType: type, chatId: id, maxLines: 2000 }).filter((m) => !m.notice_type);
   if (!history.length) return { updated: false, skippedReason: 'empty_history' };
 
   const lastAt = Number(profile.lastDistilledAt) || 0;

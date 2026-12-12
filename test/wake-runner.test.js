@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
 import {
   formatWakePrompt,
   coalescePendingWakes,
@@ -8,6 +12,50 @@ import {
   shouldRotateSession,
   ensureHealthySession,
 } from '../src/wake-runner.js';
+
+test('runner drops a previously queued muted wake and keeps gray-bar outcomes out of decisions.jsonl', { timeout: 10_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snow-notice-runner-'));
+  const cli = path.join(dir, 'api');
+  const prompts = path.join(dir, 'prompts.jsonl');
+  fs.writeFileSync(cli, `const fs = require('node:fs');
+const route = process.argv[3];
+if (route.endsWith('/prompt')) fs.appendFileSync(process.env.TEST_PROMPTS, process.argv[5] + String.fromCharCode(10));
+const data = route.includes('/message') ? [] : route.endsWith('/active') ? {} : { id: 'ses-test' };
+console.log(JSON.stringify({ data }));
+`);
+  const now = Date.now();
+  const group = { at: now, chat_type: 'group', new: [] };
+  fs.writeFileSync(path.join(dir, 'queue.jsonl'), [
+    { ...group, n: 1, id: 'muted', reason: 'mention', group_id: '30001' },
+    { ...group, n: 2, id: 'gray-bar', reason: 'group_ban', group_id: '30002', notice_at: now, trigger_notice_id: 'notice:2',
+      new: [{ id: 'notice:2', notice_type: 'group_ban', text: '小张被禁言 10分钟' }] },
+  ].map((row) => JSON.stringify(row)).join('\n') + '\n');
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ groups: { 30001: { mutedUntil: now + 60_000 } } }));
+  const runner = spawn(process.execPath, [path.resolve(import.meta.dirname, '../scripts/wake-runner.js'), 'serve'], {
+    env: { ...process.env, WAKE_DATA_DIR: dir, RUNNER_WORK_DIR: dir, OPENCODE_HOME: dir, OPENCODE_BIN: process.execPath,
+      TEST_PROMPTS: prompts, MEMORY_DISTILL_ENABLED: '0', GROUP_VIBE_DISTILL_ENABLED: '0' },
+  });
+  let logs = '';
+  runner.stdout.on('data', (data) => { logs += data; });
+  runner.stderr.on('data', (data) => { logs += data; });
+  t.after(async () => {
+    if (runner.exitCode === null && runner.signalCode === null) {
+      const closed = new Promise((resolve) => runner.once('close', resolve));
+      runner.kill();
+      await closed;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const journal = path.join(dir, 'notice-decisions.jsonl');
+  for (let i = 0; i < 120 && !fs.existsSync(journal); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(fs.existsSync(journal), logs);
+  assert.match(logs, /"n":1,.*"blocked":"group_muted"/);
+  const sent = fs.readFileSync(prompts, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /系统灰条.*小张被禁言/);
+  assert.equal(JSON.parse(fs.readFileSync(journal, 'utf8')).trainable, false);
+  assert.equal(fs.existsSync(path.join(dir, 'decisions.jsonl')), false);
+});
 
 test('formatWakePrompt produces compact readable prompt with image path and fresh session context', () => {
   const entry = {
@@ -168,13 +216,34 @@ test('formatWakePrompt embeds per-chat memory card and hydrated history when pro
       new: [{ id: 'n1', user_id: '200002', name: '小明', text: '那我吃的什么你还记得吗' }],
     },
     {
-      chatMemoryCard: '画像/关系: 群里认识的好友\n- (f1) 12-05 晚饭吃的大白饭',
-      recentHistoryText: '- [17:29] 小明: 吃的大白饭\n- [17:29] 我: 大白饭哈哈哈',
+      chatMemoryCard: '画像/关系: 群里认识的好友\n- (f1) 12-05 晚饭吃的番茄面',
+      recentHistoryText: '- [17:29] 小明: 吃的番茄面\n- [17:29] 我: 番茄面哈哈哈',
     },
   );
   assert.match(prompt, /\[关于好友 小明\(u:200002\) 的长期记忆/);
   assert.match(prompt, /\[近期私聊记录（已跨会话恢复/);
-  assert.match(prompt, /吃的大白饭/);
+  assert.match(prompt, /吃的番茄面/);
   assert.doesNotMatch(prompt, /前文:/);
   assert.match(prompt, /scripts\/memory\.js recall --user 200002/);
+});
+
+test('sensitivity banner is rendered only when Laya sensitivity > 0 and preserved across coalesced wakes', () => {
+  const merged = coalescePendingWakes([
+    { n: 20, id: 'w20', at: 1000, chat_type: 'group', group_id: '300002', reason: 'mention', new: [{ id: 'm1', text: '普通闲聊' }], omitted: 0 },
+    { n: 21, id: 'w21', at: 2000, chat_type: 'group', group_id: '300002', reason: 'mention', sensitivity: { level: 2, topic: 'political' }, new: [{ id: 'm2', text: '聊聊敏感话题' }], omitted: 0 },
+  ], 19);
+  assert.deepEqual(merged.entry.sensitivity, { level: 2, topic: 'political' });
+
+  const sensitivePrompt = formatWakePrompt(merged.entry);
+  assert.match(sensitivePrompt, /\[高敏议题提示: Laya 判为敏感话题\(topic=political, level=2\)/);
+
+  const normalPrompt = formatWakePrompt({
+    n: 22,
+    at: 3000,
+    chat_type: 'group',
+    group_id: '300002',
+    reason: 'mention',
+    new: [{ id: 'm3', name: '群友', text: '咸豆腐脑还是甜豆腐脑？' }],
+  });
+  assert.doesNotMatch(normalPrompt, /高敏议题提示/);
 });

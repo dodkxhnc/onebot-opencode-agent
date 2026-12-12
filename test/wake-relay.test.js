@@ -51,7 +51,7 @@ test('the relay sends from the host so the container never holds the token', asy
   assert.equal(sent.length, 1);
   const invalid = await request('POST', '/send', { group_id: 'x', text: 'hi', key: 'k2' });
   assert.equal(invalid.status, 400);
-  const stranger = await request('POST', '/send', { group_id: '99999999', text: 'hi', key: 'k3' });
+  const stranger = await request('POST', '/send', { group_id: '30002', text: 'hi', key: 'k3' });
   assert.equal(stranger.status, 403, 'unknown groups are never sent to');
   const status = await request('GET', '/status');
   assert.equal(status.body.botId, '1');

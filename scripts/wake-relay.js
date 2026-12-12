@@ -4,12 +4,14 @@ import path from 'node:path';
 import { SnowLumaClient } from '../src/snowluma.js';
 import { resolveOneBotConfig } from '../src/config.js';
 import { sendGroupText, validateOutgoing } from '../src/outbox.js';
+import { persistedGroupMuteBlock } from '../src/group-notices.js';
 
 // Host-only relay: an isolated agent container never sees the OneBot token or host network.
 const root = path.resolve(import.meta.dirname, '..');
 const dataDir = path.resolve(process.env.WAKE_DATA_DIR || path.join(root, 'data/wake'));
 const socketPath = process.env.WAKE_RELAY_SOCKET || path.join(dataDir, 'relay.sock');
 const ledgerFile = path.join(dataDir, 'ledger.jsonl');
+const stateFile = path.join(dataDir, 'state.json');
 const queueFile = path.join(dataDir, 'queue.jsonl');
 const deliveredFile = path.join(dataDir, 'delivered.json');
 
@@ -31,7 +33,7 @@ function queueEntries() {
 function allowedTarget({ chatType, groupId, userId }) {
   if (process.env.WAKE_RELAY_ALLOW_ANY === '1') return true;
   try {
-    const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     if (chatType === 'private') {
       const chat = state.privates?.[userId];
       if (!chat) return false;
@@ -65,7 +67,7 @@ const server = http.createServer(async (req, res) => {
       if (!allowedTarget(target)) {
         return reply(403, { error: target.chatType === 'private' ? 'User is not in the active wake state' : 'Group is not in the active wake state' });
       }
-      const receipt = await sendGroupText(input, { client, ledgerFile });
+      const receipt = await sendGroupText(input, { client, ledgerFile, groupBlock: (groupId) => persistedGroupMuteBlock(stateFile, groupId) });
       return reply(200, receipt);
     }
     return reply(404, { error: 'Unknown command' });

@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import {
   RUNNER_DEFAULTS,
   wakeChatKey,
+  noticeWakeBlock,
   coalescePendingWakes,
   shouldHydrateChat,
   formatWakePrompt,
@@ -14,6 +15,7 @@ import {
   readQueueEntries,
   ensureHealthySession,
 } from '../src/wake-runner.js';
+import { GROUP_BAN_REASON, persistedGroupMuteBlock } from '../src/group-notices.js';
 import {
   computePromptVersion,
   fileByteSize,
@@ -46,6 +48,9 @@ const memoryFile = path.join(dataDir, 'memory.md');
 const ledgerFile = path.join(dataDir, 'ledger.jsonl');
 const friendRequestsFile = path.join(dataDir, 'friend-requests.json');
 const decisionsFile = path.join(dataDir, 'decisions.jsonl');
+const noticeDecisionsFile = path.join(dataDir, 'notice-decisions.jsonl');
+const wakeStateFile = path.join(dataDir, 'state.json');
+const policyFile = path.join(dataDir, 'policy.json');
 
 const OPENCODE_BIN = process.env.OPENCODE_BIN || 'opencode';
 const OPENCODE_HOME = process.env.OPENCODE_HOME || process.env.HOME || os.homedir();
@@ -67,6 +72,16 @@ const DISTILL_PROVIDER = process.env.MEMORY_DISTILL_PROVIDER || MODEL_CONFIG?.pr
 const DISTILL_MODEL = process.env.MEMORY_DISTILL_MODEL || MODEL_CONFIG?.id || MEMORY_DEFAULTS.distillModel;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function skipBlockedGroupWake(entry) {
+  if (!entry.group_id || (entry.chat_type && entry.chat_type !== 'group')) return false;
+  const blocked = persistedGroupMuteBlock(wakeStateFile, entry.group_id)
+    || (entry.reason === GROUP_BAN_REASON && noticeWakeBlock(entry, readJsonSafe(policyFile, {})));
+  if (!blocked) return false;
+  writeJsonAtomic(deliveredFile, { n: entry.n, id: entry.id, at: entry.at, skipped: blocked });
+  console.log(JSON.stringify({ event: 'wake-skipped-blocked', n: entry.n, group_id: entry.group_id, reason: entry.reason, blocked }));
+  return true;
+}
 
 async function opencodeApi(method, route, body) {
   const args = ['api', method, route];
@@ -258,13 +273,29 @@ let consecutiveErrors = 0;
 while (!stopping) {
   try {
     const delivered = readJsonSafe(deliveredFile, { n: 0 });
-    const entries = readQueueEntries(queueFile);
-    const picked = coalescePendingWakes(entries, delivered.n || 0);
-    const next = picked?.entry || null;
+    let picked = coalescePendingWakes(readQueueEntries(queueFile), delivered.n || 0);
+    let next = picked?.entry;
     if (!next) {
       await sleep(RUNNER_DEFAULTS.pollMs);
       continue;
     }
+    if (skipBlockedGroupWake(next)) continue;
+
+    // A separate live turn can keep this chat pending. Merge arrivals from
+    // that wait before handing a single increment to OpenCode.
+    if (state.sessionId) {
+      const idle = await waitUntilIdle(state.sessionId);
+      if (!idle) {
+        console.error(JSON.stringify({ event: 'session-busy-timeout', sessionId: state.sessionId }));
+        await sleep(5000);
+        continue;
+      }
+      const current = readJsonSafe(deliveredFile, { n: 0 });
+      picked = coalescePendingWakes(readQueueEntries(queueFile), current.n || 0);
+      next = picked?.entry;
+      if (!next || skipBlockedGroupWake(next)) continue;
+    }
+    const outcomeFile = next.reason === GROUP_BAN_REASON ? noticeDecisionsFile : decisionsFile;
 
     // Skip ancient chat wakes (e.g. after downtime), but give friend requests up to 24h
     const maxAge = next.chat_type === 'friend_request' ? Math.max(MAX_WAKE_AGE_MS, 24 * 3600_000) : MAX_WAKE_AGE_MS;
@@ -274,7 +305,7 @@ while (!stopping) {
       console.log(JSON.stringify({ event: 'wake-skipped-stale', n: next.n, chat_type: next.chat_type || 'group', group_id: next.group_id, user_id: next.user_id, ageMs }));
       try {
         const promptVer = computePromptVersion(AGENT_NAME, { opencodeHome: OPENCODE_HOME, workDir: WORK_DIR });
-        appendDecisionLog(decisionsFile, buildDecisionRecord({
+        appendDecisionLog(outcomeFile, buildDecisionRecord({
           entry: next,
           agent: AGENT_NAME,
           promptSha: promptVer.prompt_sha,
@@ -282,16 +313,6 @@ while (!stopping) {
         }));
       } catch { /* non-fatal */ }
       continue;
-    }
-
-    // Wait if current session is busy (e.g. operator chatting interactively in the attached TUI)
-    if (state.sessionId) {
-      const idle = await waitUntilIdle(state.sessionId);
-      if (!idle) {
-        console.error(JSON.stringify({ event: 'session-busy-timeout', sessionId: state.sessionId }));
-        await sleep(5000);
-        continue;
-      }
     }
 
     const ensured = await ensureHealthySession(opencodeApi, state, sessionOpts);
@@ -347,6 +368,7 @@ while (!stopping) {
       ? `${MODEL_CONFIG.providerID}/${MODEL_CONFIG.id}${MODEL_CONFIG.variant ? `:${MODEL_CONFIG.variant}` : ''}`
       : null;
 
+    if (skipBlockedGroupWake(next)) continue;
     await opencodeApi('post', `/api/session/${encodeURIComponent(ensured.sessionId)}/prompt`, {
       text: promptText,
       delivery: 'queue',
@@ -396,7 +418,7 @@ while (!stopping) {
       try {
         const mRes = await opencodeApi('get', `/api/session/${encodeURIComponent(ensured.sessionId)}/message?limit=8&order=desc&type=assistant`);
         assistantMessages = mRes?.data || [];
-        assistantMeta = extractAssistantTurnMeta(assistantMessages, { sinceAt: dispatchAt });
+        assistantMeta = extractAssistantTurnMeta(assistantMessages, { sinceAt: dispatchAt, strictTurn: true });
       } catch { /* non-fatal */ }
 
       if (chatId && (chatType === 'private' || chatType === 'group') && assistantMessages.length) {
@@ -436,7 +458,7 @@ while (!stopping) {
         friendRecord,
         turnError: idleAfterTurn ? null : 'turn_wait_timeout',
       });
-      appendDecisionLog(decisionsFile, record);
+      appendDecisionLog(outcomeFile, record);
       console.log(JSON.stringify({
         event: 'wake-outcome',
         n: record.wake_n,
@@ -447,6 +469,28 @@ while (!stopping) {
         prompt_sha: record.prompt_sha,
         elapsed_ms: record.elapsed_ms,
       }));
+      const rawAssist = String(record.assistant_text || '').trim();
+      const forgotToolSend = chatType !== 'friend_request' && record.outcome === 'skipped'
+        && record.sent_count === 0
+        && !assistantMeta?.sendAttempted
+        && /[\p{L}\p{N}]/u.test(rawAssist)
+        && !/^(?:skip|ok|done|blocked|silent|\[silent\]|跳过|不发|已处理)[\s.!。！]*$/iu.test(rawAssist);
+      if (forgotToolSend) {
+        console.error(JSON.stringify({
+          event: 'runner-forgot-tool-send',
+          n: record.wake_n,
+          group_id: record.group_id,
+          user_id: record.user_id,
+        }));
+        const recovered = await ensureHealthySession(opencodeApi, state, {
+          ...sessionOpts,
+          forceRotate: true,
+          forceReason: 'forgot_tool_send',
+        });
+        if (recovered.previousTouchedChats?.length) scheduleBackgroundDistill(recovered.previousTouchedChats);
+        console.log(JSON.stringify({ event: 'session-rotated-post-turn', sessionId: recovered.sessionId, reason: recovered.reason }));
+        saveState(state);
+      }
     } catch { /* non-fatal */ }
 
     // Refresh latest context token count right after turn completes

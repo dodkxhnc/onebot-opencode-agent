@@ -67,7 +67,7 @@ test('three chances produce warnings, the fourth stops warning', () => {
 });
 
 test('append and read round-trip through the risk journal', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-risk-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-risk.'));
   const file = path.join(dir, 'risk.jsonl');
   assert.deepEqual(readRisk(file), []);
   appendRisk(file, { at: 1, group_id: '3', user_id: '9', severity: 7, note: '要黄文' });

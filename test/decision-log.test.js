@@ -79,7 +79,7 @@ test('buildDecisionRecord assigns clean trainable labels and excludes stale/fail
     id: 'w-abc',
     at: 1_700_000_000_000,
     chat_type: 'group',
-    group_id: '100000001',
+    group_id: '30001',
     reason: 'laya_candidate',
     new: [{ text: '中午吃啥' }],
     context: [{ text: '好饿' }],

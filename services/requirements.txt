@@ -1,3 +1,5 @@
 # Install CPU PyTorch according to your platform first, e.g.:
 # pip install torch --index-url https://download.pytorch.org/whl/cpu
-laya>=0.4.0
+laya>=0.4.31,<0.5
+# Used by both the optional AI-vibe probe and its training/evaluation script.
+numpy>=1.24

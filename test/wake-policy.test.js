@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { WAKE_DEFAULTS, normalizeMessage, classifyTrigger, cooldownBlock,
-  isQuestion, mergeIncrement, countRecent } from '../src/wake-policy.js';
+import { WAKE_DEFAULTS, normalizeMessage, classifyTrigger, offlineWakeBlock,
+  isQuestion, mergeIncrement } from '../src/wake-policy.js';
 
 let seq = 0;
 const event = (over = {}) => ({
@@ -68,19 +68,17 @@ test('a short message right after my question is an answer candidate', () => {
     selfIds: new Set(), laya: { candidate: true, topic: 'ordinary', sensitivity: 0 }, random: () => 1 }), null);
 });
 
-test('ordinary candidate and low-probability chatter are separated', () => {
+test('a negative or unavailable Laya decision never falls through to random chatter', () => {
   const latest = message({ message: [{ type: 'text', data: { text: '今晚吃火锅' } }] });
   const chatter = [1, 2, 3].map((n) => ({ seq: latest.seq - n, self: false, at: 1_000_000 - n * 1000, text: '闲聊' }));
   const group = { context: [latest, ...chatter] };
   assert.equal(classifyTrigger({ latest, group, now: 1_000_000,
     laya: { candidate: true, topic: 'ordinary', sensitivity: 0 } }).reason, 'laya_candidate');
   assert.equal(classifyTrigger({ latest, group, now: 1_000_000,
-    laya: { candidate: false, topic: 'ordinary', sensitivity: 0 }, random: () => 0.01 }).reason, 'low_prob');
+    laya: { candidate: false, topic: 'ordinary', sensitivity: 0 }, random: () => 0.01 }), null);
   assert.equal(classifyTrigger({ latest, group, now: 1_000_000,
     laya: { candidate: false, topic: 'ordinary', sensitivity: 0 }, random: () => 0.9 }), null);
-  // A single quiet message is not enough to sample chatter.
-  assert.equal(classifyTrigger({ latest, group: { context: [latest] }, now: 1_000_000,
-    laya: { candidate: false, topic: 'ordinary', sensitivity: 0 }, random: () => 0.01 }), null);
+  assert.equal(classifyTrigger({ latest, group, now: 1_000_000, random: () => 0 }), null);
   // Sensitive topics never become autonomous chatter.
   assert.equal(classifyTrigger({ latest, group, now: 1_000_000,
     laya: { candidate: true, topic: 'contentious', sensitivity: 3 }, random: () => 0 }), null);
@@ -131,22 +129,14 @@ test('group-bot markdown and media-only messages never trigger autonomous chatte
     laya: { candidate: true, topic: 'ordinary', sensitivity: 0 }, random: () => 0 }), null);
 });
 
-test('cooldowns gate each reason and the hourly budget', () => {
+test('offline safety allows direct contact within bounded group and private budgets', () => {
   const now = 1_000_000;
-  assert.equal(cooldownBlock({ reason: 'laya_candidate', group: { lastTriggerAt: now - 60_000 }, now }), 'cooldown');
-  assert.equal(cooldownBlock({ reason: 'laya_candidate', group: { lastTriggerAt: now - 21 * 60_000 }, now }), null);
-  assert.equal(cooldownBlock({ reason: 'low_prob', group: { lastLowProbAt: now - 10 * 60_000 }, now }), 'cooldown');
-  assert.equal(cooldownBlock({ reason: 'mention', group: { lastTriggerAt: now - 1000 }, now }), 'cooldown');
-  assert.equal(cooldownBlock({ reason: 'mention', group: { lastTriggerAt: now - 21_000 }, now }), null);
-  const recentTriggers = Array.from({ length: WAKE_DEFAULTS.globalHourLimit }, (_, n) => now - n * 1000);
-  assert.equal(cooldownBlock({ reason: 'laya_candidate', group: {}, now, recentTriggers }), 'global_hour_limit');
-  // A direct address is never dropped by the autonomous-chatter budget.
-  assert.equal(cooldownBlock({ reason: 'mention', group: {}, now, recentTriggers }), null);
-  assert.equal(cooldownBlock({ reason: 'reply_to_me', group: {}, now, recentTriggers }), null);
-  assert.equal(cooldownBlock({ reason: 'name', group: {}, now, recentTriggers }), null);
-  assert.equal(cooldownBlock({ reason: 'low_prob', group: {}, now,
-    recentTriggers: Array.from({ length: WAKE_DEFAULTS.globalLowProbHourLimit }, (_, n) => now - n * 1000),
-    lowProbTriggers: Array.from({ length: WAKE_DEFAULTS.globalLowProbHourLimit }, (_, n) => now - n * 1000) }), 'global_low_prob_limit');
+  assert.equal(offlineWakeBlock({ reason: 'laya_candidate', chat: {}, now }), 'offline_no_proactive');
+  assert.equal(offlineWakeBlock({ reason: 'group_ban', chat: {}, now }), 'offline_no_proactive');
+  assert.equal(offlineWakeBlock({ reason: 'mention', chat: { lastTriggerAt: now - 1000 }, now }), 'cooldown');
+  assert.equal(offlineWakeBlock({ reason: 'mention', chat: { lastTriggerAt: now - 21_000 }, now }), null);
+  assert.equal(offlineWakeBlock({ reason: 'mention', chat: {}, now, recentTriggers: Array(8).fill(now) }), 'global_hour_limit');
+  assert.equal(offlineWakeBlock({ reason: 'private_message', chat: {}, now, recentTriggers: Array(30).fill(now) }), 'private_hour_limit');
 });
 
 test('mergeIncrement returns only unseen non-self messages', () => {
@@ -157,5 +147,4 @@ test('mergeIncrement returns only unseen non-self messages', () => {
   ] };
   assert.deepEqual(mergeIncrement(group, 2).map(m => m.seq), [3]);
   assert.deepEqual(mergeIncrement(group, 0).map(m => m.seq), [2, 3]);
-  assert.equal(countRecent(group, 1_000_000 - 1000), 1);
 });

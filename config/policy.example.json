@@ -1,16 +1,11 @@
 {
-  "lowProbability": 0.04,
-  "lowProbabilityMinMessages": 3,
   "globalHourLimit": 8,
-  "globalLowProbHourLimit": 2,
+  "groupBanEnabled": true,
+  "groupBanActivityMs": 120000,
   "cooldowns": {
     "mention": 20000,
     "reply_to_me": 20000,
-    "name": 30000,
-    "private_message": 6000,
-    "answer_question": 240000,
-    "laya_candidate": 1200000,
-    "low_prob": 5400000
+    "name": 30000
   },
   "private": {
     "enabled": true,
@@ -36,8 +31,9 @@
     "recheckBeforeReject": true
   },
   "groups": {
-    "123456789": {
-      "muted": false
+    "300001": {
+      "muted": false,
+      "groupBanEnabled": false
     }
   }
 }

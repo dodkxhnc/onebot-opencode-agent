@@ -21,6 +21,7 @@ test('a wake carries the image bytes so the agent can actually look at them', as
   const events = new WebSocketServer({ server: snow });
   const laya = http.createServer((req, res) => {
     req.resume(); res.setHeader('content-type', 'application/json');
+    if (req.url === '/fatigue') return res.end(JSON.stringify({ fatigue: 'fresh' }));
     res.end(JSON.stringify(req.url === '/address' ? { addressed: 'bot' } : { topic: 'ordinary', sensitivity: 0, candidate: false }));
   });
   const layaSocket = path.join(dir, 'laya.sock');
@@ -78,6 +79,7 @@ test('ambient chatter never downloads images; only direct address does', async (
   const events = new WebSocketServer({ server: snow });
   const laya = http.createServer((req, res) => {
     req.resume(); res.setHeader('content-type', 'application/json');
+    if (req.url === '/fatigue') return res.end(JSON.stringify({ fatigue: 'fresh' }));
     res.end(JSON.stringify(req.url === '/address' ? { addressed: 'other' } : { topic: 'ordinary', sensitivity: 0, candidate: true }));
   });
   const layaSocket = path.join(dir, 'laya.sock');

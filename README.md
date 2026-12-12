@@ -4,7 +4,7 @@
 [![Maintenance](https://img.shields.io/badge/Maintenance-Low_%2F_Best--Effort-yellow.svg)](#维护说明-maintenance)
 [![Protocol](https://img.shields.io/badge/Protocol-OneBot_v11-brightgreen.svg)](#协议兼容)
 
-面向 **OneBot v11** 与 **OpenCode** 的事件驱动 QQ 智能体编排层：结合 **本地 Laya 小模型四路门控（含机味识别）**、**三层跨会话记忆与本地历史检索**、**零 Prompt Cache 破坏的 Vision 看图子代理**、**有界滚动会话调度与连发合并**、**两段式好友申请审核（24h 沉淀复核）**、**干净决策打点日志** 与 **幂等拟人发信账本**。
+面向 **OneBot v11** 与 **OpenCode** 的事件驱动 QQ 智能体编排层：结合 **本地 Laya 小模型门控（含机味与疲惫度）**、**三层跨会话记忆与本地历史检索**、**零 Prompt Cache 破坏的 Vision 看图子代理**、**有界滚动会话调度与连发合并**、**两段式好友申请审核（24h 沉淀复核）**、**干净决策打点日志** 与 **幂等拟人发信账本**。
 
 > **说明（与协议端完全独立）**
 > 本仓库只公开独立自研的 Agent 编排与风控增量部分，**不包含、不捆绑、不分发** SnowLuma、QQ 客户端或任何第三方协议端代码/镜像。它通过标准 OneBot v11 HTTP/WebSocket 与外部协议端交互（兼容 NapCat / Lagrange / LLOneBot / 既有 SnowLuma 运行时等）。
@@ -13,14 +13,16 @@
 
 ## 核心设计亮点
 
-### 1. 本地小模型（Laya）四路门控，过滤群聊噪音与 AI 机味互刷
-[services/laya_server.py](services/laya_server.py) 在本地 CPU 上通过 Unix Socket（或 [scripts/laya-tcp-bridge.js](scripts/laya-tcp-bridge.js)）提供四个无状态分类接口：
+### 1. 本地 Laya 门控：语境、机味与聊天节奏
+[services/laya_server.py](services/laya_server.py) 在本地 CPU 上通过 Unix Socket（或 [scripts/laya-tcp-bridge.js](scripts/laya-tcp-bridge.js)）提供无状态分类接口：
 - `POST /address`：昵称简称消歧（区分“真在叫 Bot”还是“重名/提到同名角色/回复别人”）；
 - `POST /judge`：低成本判断是否值得自然插话，以及话题敏感度分级（`ordinary` / `history` / `contentious` / `urgent`）；
 - `POST /friend`：好友申请历史关系初筛（`related` / `uncertain` / `none`），对抗验证留言里的社工话术和提示词注入；
-- `POST /bot-style`：配合 [src/bot-style.js](src/bot-style.js) 的多消息滑窗启发式检测，识别群内明显 AI 客服腔 / 模板扮演型 Bot，支持 `observe` / `proactive_only` / `throttle` / `block_all` 四档策略与白/黑名单覆盖，防止多个 Bot 在群里互相无限刷屏。
+- `POST /bot-style`：配合 [src/bot-style.js](src/bot-style.js) 的多消息滑窗、声明式机器人和思考过程泄漏检测标记明显的机器人；支持 `observe` / `proactive_only` / `throttle` / `block_all` 四档策略与白/黑名单覆盖。有训练探针时复用探针评分。
+- `POST /ai-vibe`：可选 ModernBERT 探针，返回发言样本的风格分数和聚合结果。群内 `人机味`、`测人机`、`测ai味` 可检测自己、被回复或 @ 的成员，也可跟一个 QQ 号。命令由本地服务直接处理，不唤醒 OpenCode。分数反映语言风格，不是账号身份鉴定。
+- `POST /fatigue`：用本会话和跨群实际发言量判断 `fresh`（可主动接话）、`winding_down`（只接直接互动）或 `tired`（暂停主动接话及持续互回，主人和首次强呼叫仍可接）。私聊也评估。只有 Laya 判定不可用时才启用旧冷却与小时配额，并暂停主动接话；高于全局 `globalHourLimit` 的显式群配额在降级时独立计数。`wake-fatigue` 日志记录发言负荷和分类，不含聊天原文。
 
-所有请求均为不可信数据，且规则层 + 小模型层只负责分流与提醒，绝不直接替大模型下回复结论。
+对敏感议题，唤醒提示按需加入 `[高敏议题提示]`。模板区分日常好恶、普通分歧和高敏议题；风险标签作为语境提示。所有聊天请求均为不可信数据。
 
 ### 2. 两段式好友申请审核（绝不自动同意）
 [src/friend-requests.js](src/friend-requests.js) + [scripts/wake.js](scripts/wake.js) 同时监听标准 OneBot `request_type: "friend"` 事件，并兼容轮询疑难好友申请接口（`get_doubt_friends_add_request` / `set_doubt_friends_add_request`，不支持时静默跳过）：
@@ -43,12 +45,16 @@
 - **第 2 层（分好友/分群结构化长期记忆 + 按群去 Bot 群风卡 `vibe`）**：会话轮转时后台非阻塞整理 `data/wake/memory/{users,groups}/<id>.json`（防注入、去重、条目上限）；群聊还支持通过 [src/style-distill.js](src/style-distill.js) **剔除群内其他 Bot 账号与噪音后**提纯真人说话节奏、常用安全梗与避坑项（24h 冷却 + 人工锁定防覆盖），并提供 `scripts/style-distill.js analyze / group / persona` 对比主人/纯真人/机器人语料差距；
 - **第 3 层（冷会话自动热恢复 + 毫秒级本地回忆 CLI）**：新会话、首次触达某聊天或间隔较久时，自动注入该会话的长期记忆与群风卡 + 近期紧凑对话；同时提供 `node scripts/memory.js recall / remember / forget / backfill / distill / vibe` 按需操作；
 - **同会话连发合并（`coalescePendingWakes`）**：自动合并队列头部连续同一聊天的多条待处理唤醒，让 Agent 一次理解完整上下文再统一回应；
+- **抗机器人污染**：群风蒸馏滤除声明式 Bot、思考过程泄漏及系统灰条；若机器人发言占比或账号数过高则中止蒸馏，并清理已缓存、未人工锁定的自动群风；
+- **漏调发信工具自愈**：本轮有回复正文却没有发信记录时，Runner 轮换会话恢复后续发信指令，不自动代发该轮正文；
 - **干净决策打点（`decisions.jsonl`）**：[src/decision-log.js](src/decision-log.js) 为每次唤醒记录 `prompt_sha`、Laya 原始输入输出、真实发信结果与错误状态，自动标记 `trainable: false` 排除上游报错/超时噪声，便于后续微调本地 Laya 模型。
 
 ### 5. 幂等发信账本 + 拟人多气泡 + 隔离中继
 - [src/outbox.js](src/outbox.js) 在调用 OneBot 前先写 `uncertain` 预留记录到 `ledger.jsonl`，保证同一 `key` 绝不重复发送；支持群聊（`group_id`）与私聊（`user_id`）、`reply_to` 存在性校验、QQ 经典小黄脸 `[face:id]` 解析、`texts` 1～4 条自然停顿分气泡与贴纸发送；
 - [src/wake-risk.js](src/wake-risk.js) 提供按用户滑窗计次的风险降权机制；
 - [scripts/wake-relay.js](scripts/wake-relay.js) 与 [scripts/sandbox-model-proxy.js](scripts/sandbox-model-proxy.js) 可选地将 OneBot Token 和上游模型 Key 隔离在宿主机侧，仅向容器暴露最小白名单接口。
+- 配备探针时，群聊 `wake.js send` 可在发出前按 AI 味分数提示改写一次（`high_ai_vibe`）。`LAYA_VIBE_GATE=0` 关闭，`LAYA_VIBE_GATE_THRESHOLD` 调整阈值，单次 JSON 可传 `allow_ai_vibe: true` 跳过。私聊、纯表情包和很短的消息不走门控；不可用时继续发送。
+- 群禁言、解禁、踢人和撤回会以系统灰条进入上下文与历史。自身禁言或全员禁言时停止群唤醒和发送，群主/管理员不受全员禁言限制。群友刚发过言又被禁言时，只有 Laya 判定适合自然接话且节奏为 `fresh` 才能唤醒。用全局或群级 `groupBanEnabled: false` 关闭这类唤醒；处理结果记录到 `notice-decisions.jsonl`。
 
 ---
 
@@ -57,7 +63,7 @@
 ```mermaid
 flowchart LR
   OB["OneBot v11 Runtime<br/>(HTTP + WebSocket)"] <--> Wake["scripts/wake.js serve<br/>群聊 / 私聊 / 好友申请分流"]
-  Wake <--> Laya["services/laya_server.py<br/>(/judge, /address, /friend, /bot-style)"]
+  Wake <--> Laya["services/laya_server.py<br/>(/judge, /address, /friend, /bot-style, /ai-vibe, /fatigue)"]
   Wake --> Queue["data/wake/queue.jsonl<br/>+ history/ + images/ + friend-requests.json"]
   Queue --> Runner["scripts/wake-runner.js serve<br/>滚动会话 + 记忆热恢复 + 后台蒸馏 + decisions.jsonl"]
   Runner --> OC["OpenCode Server<br/>Primary Persona Agent"]
@@ -89,7 +95,8 @@ flowchart LR
 │   ├── stickers.js             # 语用表情包情绪库 CLI（list / save / meta / enrich / remove）
 │   └── lookup.js               # 可选：联网/社交趋势查询小工具（OpenAI 兼容接口）
 ├── services/
-│   ├── laya_server.py          # 本地 Laya CPU 推理服务（/judge, /address, /friend, /bot-style, /health）
+│   ├── laya_server.py          # 本地 Laya CPU 推理与 /health
+│   ├── ai_vibe_probe.py        # 可选 ModernBERT 机味探针
 │   └── requirements.txt
 ├── src/                        # 核心纯 JS 模块（仅依赖 ws 与 json5）
 └── test/                       # 端到端与单元测试（纯本地 Mock，不发真实消息）
@@ -109,7 +116,7 @@ flowchart LR
 
 ```bash
 npm install
-npm test
+LAYA_VIBE_GATE=0 npm test
 ```
 
 全部单测使用本地 Mock HTTP/WS/Laya 服务，无需任何真实账号或外部网络。
@@ -163,11 +170,49 @@ node scripts/wake.js bot-style     # 查看机味检测档案（可用 bot-mark 
 node scripts/stickers.js list      # 查看本地表情包库
 ```
 
+### 可选：训练 AI 味探针与检查疲惫度
+
+按 [services/requirements.txt](services/requirements.txt) 安装 CPU PyTorch、Laya 和 NumPy。准备与服务相同版本的 Laya ModernBERT 模型（`LAYA_MODEL_PATH`）及获准使用的本地历史：`WAKE_DATA_DIR/history/group-*.jsonl`、可选的 `bot-style.json` 与发信账本 `ledger.jsonl`。
+
+可在忽略的 `data/ai-vibe-dataset.local.json` 中填写采集配置；以下 ID 均为示例。各字段可省略：
+
+```json
+{
+  "ownerIds": ["10001"],
+  "selfBotIds": ["900001"],
+  "excludeSpeakerIds": ["900002"],
+  "utilityBotNames": ["示例提醒助手"],
+  "hardEvalGroupIds": ["300001"],
+  "verifiedHumanIds": ["20001", "20002"],
+  "topicTerms": ["示例活动简称"],
+  "botAuditEras": [{
+    "name": "example-period",
+    "start": "2025-01-01T00:00:00Z",
+    "end": "2025-02-01T00:00:00Z",
+    "groupIds": ["300001"]
+  }]
+}
+```
+
+Owner 和自身账号从训练及盲测留出；`excludeSpeakerIds` 和 `utilityBotNames` 从训练与评测池排除工具账号。`hardEvalGroupIds` 配合 `verifiedHumanIds` 留出专项评测的真人样本，`topicTerms` 限制主题词比例。`botAuditEras` 指定群聊账本审计时段，可选 `groupIds`、`excludeGroupIds` 和 `windowSize`。训练、校准、盲测和专项评测按说话人隔离并平衡类别；前三组缺少任一类别时需补充有效样本。
+
+```bash
+node scripts/build-ai-vibe-dataset.js --config data/ai-vibe-dataset.local.json
+python3 scripts/train-ai-vibe-probe.py --model-dir ./data/laya/model
+# 启动 Laya 服务后，可指定 LAYA_SOCKET 或 LAYA_TCP 连接
+node --env-file-if-exists=.env scripts/ai-vibe-check.js --text "我换了个键盘"
+node --env-file-if-exists=.env scripts/ai-vibe-check.js --self --limit 40
+node --env-file-if-exists=.env scripts/smoke-laya-fatigue.js
+```
+
+默认数据集在 `data/laya/datasets/ai-vibe-v1/`，训练输出在 `data/laya/models/ai-vibe-probe-v1/`。可用 `LAYA_AI_VIBE_PROBE` 指向本地 `probe.pt`，再重启 Laya 服务。没有权重时 `/bot-style` 回退到基础模型，`/ai-vibe` 不可用。训练集、评测集和权重均只保存在本地。
+
 ---
 
 ## 协议兼容
 
-- 依赖的标准 OneBot v11 接口：`get_login_info`、`get_friend_list`、`get_group_list`、`get_group_member_info`、`get_group_msg_history`、`get_msg`、`send_group_msg`、`send_private_msg`、`set_friend_add_request`。
+- 依赖的标准 OneBot v11 接口：`get_login_info`、`get_friend_list`、`get_group_list`、`get_group_info`、`get_group_member_info`、`get_group_msg_history`、`get_msg`、`send_group_msg`、`send_private_msg`、`set_friend_add_request`。
+- 全员禁言确认依赖协议端提供 `group_all_shut`（`-1` 为开启，`0` 为关闭），因为部分实现也会用 `user_id: 0` 表示无法解析的成员。
 - 可选扩展接口：`get_doubt_friends_add_request`、`set_doubt_friends_add_request`（若协议端未实现，守护进程会自动忽略，不影响标准好友申请流程）。
 
 ---

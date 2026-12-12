@@ -55,6 +55,11 @@ const LLM_OPENER_PATTERN = /^(?:哇[，,!！]?|确实(?:如此|呢|呀|哦)?[，
 const LLM_CLOSER_QUESTION_PATTERN = /(?:你觉得呢|你怎么看呢|你平时(?:也|最)?(?:喜欢|有什么).{1,16}吗|你最近(?:有|在).{1,16}吗|你有什么.{1,14}吗|你想聊聊.{1,12}吗)[？?~～\s]*$/u;
 const PURE_URL_PATTERN = /^https?:\/\/\S+$/iu;
 
+// Strictly official/self-declared bot names only — avoids false positives on humans
+// who mention "报故障" or complain about a bot in their nickname.
+export const DECLARED_BOT_NAME_RE = /^(?:Q群管家|群管家|小冰)$|管理员Q群管家|(?:主人|妈妈|妈咪|制作者|宿主)\s*[:：]?\s*\d{5,}|(?:服务平台助理|小助手|自动回复|报时机器人)/iu;
+export const BOT_COT_LEAK_RE = /(?:【我需要回复什么|【我为什么想回复|【期望对方反应|^\s*<think>|^\s*\[思考\]|^\s*思考过程[：:])/iu;
+
 export function normalizeBotStyleConfig(custom = {}, base = BOT_STYLE_DEFAULTS) {
   const merged = { ...BOT_STYLE_DEFAULTS, ...(base || {}), ...(custom || {}) };
   merged.enabled = merged.enabled !== false;
@@ -82,6 +87,11 @@ export function analyzeMessageStyle(rawText) {
   const len = text.length;
   const cues = [];
   let score = 0;
+
+  if (BOT_COT_LEAK_RE.test(text)) {
+    cues.push('cot_leak');
+    score += 1.0;
+  }
 
   let clicheHits = 0;
   for (const re of ASSISTANT_CLICHE_PATTERNS) {
@@ -287,8 +297,16 @@ export function recordStyleSample(store, { userId, name = '', text = '', groupId
   profile.cleanHumanStreak = analysis.cleanHuman ? (profile.cleanHumanStreak || 0) + 1 : 0;
   profile.summary = summarizeUserStyle(profile.samples);
 
-  // Automatic recovery: consecutive clean short human messages clear automatic suspect/bot status
-  if (!profile.manual && profile.status !== 'human' && profile.cleanHumanStreak >= cfg.humanRecoveryMessages) {
+  const declaredBotName = DECLARED_BOT_NAME_RE.test(profile.name || '');
+  const hasCotLeak = analysis.cues.includes('cot_leak');
+
+  // Immediate confirmation for self-declared bot nicknames or leaked chain-of-thought
+  if (!profile.manual && (declaredBotName || hasCotLeak)) {
+    profile.status = 'bot';
+    profile.verdictAt = profile.lastSeenAt;
+    profile.verdictSource = hasCotLeak ? 'cot_leak' : 'declared_bot_name';
+  } else if (!profile.manual && profile.status !== 'human' && profile.cleanHumanStreak >= cfg.humanRecoveryMessages) {
+    // Automatic recovery: consecutive clean short human messages clear automatic suspect/bot status
     profile.status = 'human';
     profile.verdictAt = profile.lastSeenAt;
     profile.verdictSource = 'human_recovery';
@@ -321,6 +339,10 @@ export function effectiveBotStatus(userId, profile, rawCfg = BOT_STYLE_DEFAULTS,
   if (isUserAllowlisted(userId, profile, cfg)) return 'human';
   if (isUserBlocklisted(userId, profile, cfg)) return 'bot';
   if (!profile) return 'human';
+  if (profile.manual === 'bot' || profile.manual === 'human') return profile.manual;
+  if (DECLARED_BOT_NAME_RE.test(profile.name || '')) {
+    return 'bot';
+  }
   if (profile.status === 'bot') {
     if (profile.verdictAt && now - profile.verdictAt > cfg.verdictTtlMs) {
       return 'suspect';
@@ -341,6 +363,7 @@ export function shouldCheckBotStyle(userId, profile, rawCfg = BOT_STYLE_DEFAULTS
   const cfg = normalizeBotStyleConfig(rawCfg);
   if (!cfg.enabled || !profile) return false;
   if (isUserAllowlisted(userId, profile, cfg) || isUserBlocklisted(userId, profile, cfg)) return false;
+  if (DECLARED_BOT_NAME_RE.test(profile.name || '')) return false;
 
   const summary = profile.summary || summarizeUserStyle(profile.samples);
   if (summary.count < cfg.minMessages) return false;

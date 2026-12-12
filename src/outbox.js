@@ -131,6 +131,7 @@ export async function sendGroupText(input, {
   sleep = defaultSleep,
   random = Math.random,
   stickersDir = DEFAULT_STICKERS_DIR,
+  groupBlock = () => null,
 }) {
   const { chatType, groupId, userId, texts, sticker, stickers, stickerPosition, key, replyTo } = validateOutgoing(input, { stickersDir });
   const targetMeta = chatType === 'private'
@@ -143,6 +144,12 @@ export async function sendGroupText(input, {
 
   const receipts = readLedger(ledgerFile);
   if (receipts.has(key)) return { duplicate: true, receipt: receipts.get(key) };
+  const blocked = () => chatType === 'group' && groupBlock(groupId);
+  function blockedReceipt(reason, sentCount = 0) {
+    return { ok: false, blocked: reason, sent_count: sentCount };
+  }
+  const initialBlock = blocked();
+  if (initialBlock) return blockedReceipt(initialBlock);
   // QQ renders an unresolvable quote with an epoch timestamp, so prove the id exists before sending.
   if (replyTo) {
     const probe = /^-?\d+$/.test(replyTo) ? Number(replyTo) : replyTo;
@@ -172,6 +179,8 @@ export async function sendGroupText(input, {
     : [...textParts, ...stickerParts];
 
   if (parts.length === 1) {
+    const reason = blocked();
+    if (reason) return blockedReceipt(reason);
     const part = parts[0];
     fs.appendFileSync(ledgerFile, `${JSON.stringify({ key, ...targetMeta, status: 'uncertain', at: Date.now() })}\n`, { mode: 0o640 });
     const message = [
@@ -207,6 +216,12 @@ export async function sendGroupText(input, {
     if (receipts.has(subKey)) {
       results.push(receipts.get(subKey));
       continue;
+    }
+    const reason = blocked();
+    if (reason) {
+      const receipt = blockedReceipt(reason, results.length);
+      if (results.length) fs.appendFileSync(ledgerFile, `${JSON.stringify({ key, ...targetMeta, status: 'blocked', at: Date.now(), ...receipt })}\n`, { mode: 0o640 });
+      return receipt;
     }
     fs.appendFileSync(ledgerFile, `${JSON.stringify({ key: subKey, ...targetMeta, status: 'uncertain', at: Date.now() })}\n`, { mode: 0o640 });
     const message = [

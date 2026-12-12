@@ -85,22 +85,27 @@ export function summarizeLedgerTurn(ledgerFile, {
 /**
  * Extract compact metadata from OpenCode assistant messages generated during a turn.
  */
-export function extractAssistantTurnMeta(messages, { sinceAt = 0 } = {}) {
+export function extractAssistantTurnMeta(messages, { sinceAt = 0, strictTurn = false } = {}) {
   if (!Array.isArray(messages) || !messages.length) {
     return { error: null, reply_text: null, agent: null, model: null };
   }
   const turnMsgs = messages.filter((m) => {
     const created = Number(m?.time?.created || 0);
+    if (strictTurn && sinceAt) return created >= sinceAt;
     return !sinceAt || !created || created >= sinceAt - 2000;
   });
-  const pool = turnMsgs.length ? turnMsgs : messages.slice(0, 1);
+  const pool = turnMsgs.length || strictTurn ? turnMsgs : messages.slice(0, 1);
 
   let error = null;
   let reply_text = null;
   let agent = null;
   let model = null;
+  let sendAttempted = false;
 
   for (const m of pool) {
+    if (strictTurn && Array.isArray(m?.content)) {
+      sendAttempted ||= m.content.some((part) => part?.type === 'tool' && /\bwake\.js\s+send\b/.test(JSON.stringify(part.state?.input ?? part.input ?? {})));
+    }
     if (!agent && m?.agent) agent = String(m.agent);
     if (!model && m?.model?.id) {
       const prov = m.model.providerID ? `${m.model.providerID}/` : '';
@@ -124,7 +129,7 @@ export function extractAssistantTurnMeta(messages, { sinceAt = 0 } = {}) {
       reply_text = m.content.trim().replace(/\s+/g, ' ').slice(0, 80);
     }
   }
-  return { error, reply_text, agent, model };
+  return { error, reply_text, agent, model, ...(strictTurn ? { sendAttempted } : {}) };
 }
 
 function normalizeLayaSnapshot(entry) {
@@ -214,6 +219,7 @@ export function buildDecisionRecord({
     trainable = true;
   }
 
+  if (reason === 'group_ban') trainable = false;
   if (trainable && chatType !== 'friend_request') {
     if (reason === 'laya_candidate' || reason === 'low_prob' || reason === 'answer_question') {
       teacher = { speech: outcome === 'replied' ? 'reply' : 'silent' };
@@ -245,7 +251,7 @@ export function buildDecisionRecord({
     elapsed_ms: elapsedMs != null ? Math.round(elapsedMs) : null,
     new_count: Array.isArray(entry?.new) ? entry.new.length : 0,
     context_count: Array.isArray(entry?.context) ? entry.context.length : 0,
-    laya: normalizeLayaSnapshot(entry),
+    laya: reason === 'group_ban' ? null : normalizeLayaSnapshot(entry),
     outcome,
     sent_count: sent,
     messages_sent: messagesSent,

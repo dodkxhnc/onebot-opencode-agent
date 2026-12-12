@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
+import { loadChatHistory } from '../src/memory.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const run = (args, { dir, env = {}, input } = {}) => new Promise((resolve) => {
@@ -36,6 +37,7 @@ test('watch daemon enqueues one increment per event and wait returns it once', a
     req.on('end', () => {
       res.setHeader('content-type', 'application/json');
       const verdict = req.url === '/address' ? { addressed: 'bot' }
+        : req.url === '/fatigue' ? { fatigue: 'fresh' }
         : { topic: 'ordinary', sensitivity: 0, candidate: true };
       res.end(JSON.stringify(verdict));
     });
@@ -92,6 +94,199 @@ test('watch daemon enqueues one increment per event and wait returns it once', a
   assert.deepEqual(sent[1].message[0], { type: 'reply', data: { id: '4' } });
   assert.equal(sent[1].message[1].type, 'text');
   assert.equal(exited, null, `daemon must stay up: ${errors}`);
+});
+
+test('online Laya governs wakes despite legacy limits; unavailable Laya falls back and mute still blocks', { timeout: 15000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snow-notices-'));
+  const highGroup = 300001;
+  const sent = [], lookedUp = [];
+  const calls = [];
+  let fatigue = 'fresh', candidate = true, failJudge = false;
+  let allShut = 0;
+  fs.writeFileSync(path.join(dir, 'policy.json'), JSON.stringify({ globalHourLimit: 0, globalLowProbHourLimit: 0,
+    lowProbability: 1, groupBanProbability: 0.2, cooldowns: { mention: 3_600_000, group_ban: 3_600_000 },
+    groups: { '30003': { globalHourLimit: 10 } },
+    private: { cooldownMs: 3_600_000, hourLimit: 0, ownerIds: ['5'] } }));
+  const snow = http.createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    const args = JSON.parse(body);
+    let data = {};
+    if (req.url === '/get_login_info') data = { user_id: 1, nickname: '小星' };
+    if (req.url === '/get_group_info') data = { group_all_shut: allShut };
+    if (req.url === '/get_group_member_info') {
+      lookedUp.push(args);
+      data = { nickname: 'QQ昵称', card: '群管小陈', role: 'member' };
+    }
+    if (req.url === '/send_group_msg') { sent.push(args); data = { message_id: 900 + sent.length }; }
+    res.end(JSON.stringify({ status: 'ok', retcode: 0, data }));
+  });
+  const events = new WebSocketServer({ server: snow });
+  const laya = http.createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    calls.push({ endpoint: req.url, ...JSON.parse(body) });
+    if ((req.url === '/judge' && failJudge) || (req.url === '/fatigue' && fatigue == null)) {
+      res.writeHead(503);
+      return res.end();
+    }
+    res.end(JSON.stringify(req.url === '/fatigue' ? { fatigue } : { topic: 'ordinary', sensitivity: 0, candidate }));
+  });
+  const socket = path.join(dir, 'laya.sock');
+  await new Promise((resolve) => laya.listen(socket, resolve));
+  await new Promise((resolve) => snow.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${snow.address().port}/`;
+  const env = { SNOWLUMA_HTTP_URL: base, SNOWLUMA_WS_URL: base.replace('http:', 'ws:'), LAYA_SOCKET: socket,
+    WAKE_GATHER_MS: '100', WAKE_REVIEW_DELAY_MS: '250', WAKE_DISABLE_FRIEND_POLL: '1', LAYA_VIBE_GATE: '0' };
+  const daemon = spawn(process.execPath, ['--import=data:text/javascript,Math.random=()=>0.9', 'scripts/wake.js', 'serve'], {
+    cwd: root, env: { ...process.env, WAKE_DATA_DIR: dir, WAKE_RELAY_SOCKET: '', LAYA_TCP: '', ...env },
+  });
+  let errors = ''; daemon.stderr.on('data', (x) => errors += x);
+  daemon.stdout.resume();
+  t.after(async () => {
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      const closed = new Promise((resolve) => daemon.once('close', resolve));
+      daemon.kill();
+      await closed;
+    }
+    for (const ws of events.clients) ws.terminate();
+    events.close(); laya.close(); snow.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const until = async (fn) => {
+    for (let i = 0; i < 160; i++) { if (fn()) return; await delay(25); }
+    throw new Error(`wait timed out: ${errors}`);
+  };
+  const state = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+  const queue = () => fs.existsSync(path.join(dir, 'queue.jsonl'))
+    ? fs.readFileSync(path.join(dir, 'queue.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+  const history = (chatId = highGroup) => loadChatHistory(dir, { chatId, chatType: 'group' }).filter((m) => m.notice_type);
+  await until(() => events.clients.size && fs.existsSync(path.join(dir, 'state.json')));
+  const ws = [...events.clients][0];
+  const push = (event) => ws.send(JSON.stringify({ self_id: 1, group_id: highGroup, ...event }));
+  const chat = (message_id, { group_id = highGroup, addressed = false, user_id = 2 } = {}) => push({ post_type: 'message',
+    message_type: 'group', user_id, group_id, message_id, sender: { nickname: '小张', card: '群名片小张' },
+    message: [...(addressed ? [{ type: 'at', data: { qq: '1' } }] : []), { type: 'text', data: { text: '刚说完一件事' } }] });
+  const ban = (user_id, fields = {}) => ({ post_type: 'notice', notice_type: 'group_ban', sub_type: 'ban',
+    user_id, operator_id: 3, duration: 600, time: Math.floor(Date.now() / 1000), ...fields });
+  const send = async (key) => {
+    const result = await run(['send'], { dir, env, input: { group_id: highGroup, text: '在', key } });
+    assert.equal(result.code, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+
+  chat(11);
+  const first = ban(2);
+  push(ban(2, { group_id: 30001 })); // no recent member activity
+  push(first);
+  push(first);
+  await until(() => queue().length === 1 && history().length === 1 && history(30001).length === 1);
+  assert.equal(queue()[0].reason, 'group_ban');
+  assert.equal(queue()[0].group_id, String(highGroup));
+  assert.equal(queue()[0].laya, undefined);
+  assert.equal(queue()[0].new.at(-1).text, '群名片小张被群管小陈禁言 10分钟');
+  assert.ok(calls.some((c) => c.endpoint === '/judge' && c.trigger === 'group_ban' && c.text.includes('禁言 10分钟')));
+  assert.ok(calls.some((c) => c.endpoint === '/fatigue' && c.text.includes('禁言 10分钟')));
+  push(ban(2, { duration: 240 }));
+  await until(() => queue().length === 2); // another gray bar within the old 30-min/60-sec windows
+  fatigue = 'winding_down';
+  push(ban(2, { duration: 60 }));
+  await until(() => state().lastSkip?.blocked === 'fatigue');
+  candidate = false;
+  push(ban(2, { duration: 90 }));
+  await until(() => state().lastSkip?.blocked === 'laya_silent');
+  push(ban(2, { sub_type: 'lift_ban', duration: 0 }));
+  push({ ...ban(2), notice_type: 'group_recall', message_id: -717, operator_id: 2 });
+  push({ ...ban(2), notice_type: 'group_decrease', sub_type: 'kick' });
+  await until(() => history().length === 7);
+  assert.equal(lookedUp.filter((r) => r.group_id === highGroup && r.user_id === 3).length, 1);
+  assert.equal(queue().length, 2);
+
+  chat(12, { addressed: true });
+  push(ban(1));
+  await until(() => state().groups[highGroup].mutedUntil > Date.now());
+  assert.equal((await send('muted')).blocked, 'group_muted');
+  chat(13, { addressed: true });
+  await delay(200);
+  assert.equal(queue().length, 2);
+  assert.equal(sent.length, 0);
+  push(ban(1, { sub_type: 'lift_ban', duration: 0 }));
+  await until(() => state().groups[highGroup].mutedUntil === 0);
+  assert.equal((await send('unmuted')).status, 'sent');
+
+  // An unresolved personal target is also zero in the real SnowLuma decoder.
+  push(ban(0));
+  await until(() => history().some((m) => /身份未确认/.test(m.text)));
+  assert.equal(state().groups[highGroup].wholeMute, false);
+  allShut = -1;
+  push(ban(0, { duration: 2 ** 31 - 1 }));
+  await until(() => state().groups[highGroup].wholeMute && history().some((m) => /开启了全员禁言/.test(m.text)));
+  chat(14, { addressed: true });
+  assert.equal((await send('whole-muted')).blocked, 'whole_group_muted');
+  assert.equal(queue().length, 2);
+  push({ post_type: 'notice', notice_type: 'group_admin', sub_type: 'set', user_id: 1 });
+  await until(() => state().groups[highGroup].botRole === 'admin');
+  assert.equal((await send('admin-exempt')).status, 'sent');
+  push({ post_type: 'notice', notice_type: 'group_admin', sub_type: 'unset', user_id: 1 });
+  await until(() => state().groups[highGroup].botRole === 'member');
+  allShut = 0;
+  push(ban(0, { sub_type: 'lift_ban', duration: 0 }));
+  await until(() => state().groups[highGroup].wholeMute === false && history().some((m) => /关闭了全员禁言/.test(m.text)));
+  chat(15, { addressed: true });
+  await until(() => queue().length === 3);
+  assert.equal(queue()[2].reason, 'mention');
+  assert.ok(queue()[2].new.some((m) => m.notice_type === 'group_ban'));
+  assert.equal((await send('whole-unmuted')).status, 'sent');
+  assert.equal(sent.length, 3);
+
+  candidate = true;
+  fatigue = 'tired';
+  chat(16, { group_id: 30001 });
+  await until(() => state().lastSkip?.reason === 'laya_candidate' && state().lastSkip?.blocked === 'fatigue');
+  assert.equal(queue().length, 3);
+  fatigue = 'fresh';
+  chat(17, { group_id: 30001 });
+  await until(() => queue().length === 4);
+  assert.equal(queue()[3].reason, 'laya_candidate');
+  assert.equal(queue()[3].laya.task, 'judge');
+  assert.equal(queue()[3].laya.output.candidate, true);
+  assert.equal(queue()[3].fatigue, undefined);
+
+  const dm = (message_id, user_id = 4, self = false) => push({
+    post_type: self ? 'message_sent' : 'message', message_type: 'private', sub_type: 'friend',
+    user_id: self ? 1 : user_id, target_id: user_id, message_id,
+    message: [{ type: 'text', data: { text: '文件发给谁？' } }],
+  });
+  dm(21);
+  await until(() => queue().length === 5);
+  dm(22);
+  await until(() => queue().length === 6);
+  fatigue = 'tired';
+  dm(23, 4, true);
+  dm(24);
+  dm(25, 4, true);
+  dm(26);
+  await until(() => state().lastSkip?.chat_type === 'private' && state().lastSkip?.blocked === 'fatigue');
+  assert.equal(queue().length, 6);
+  dm(27, 5);
+  await until(() => queue().length === 7);
+  assert.equal(queue()[6].is_owner, true);
+
+  fatigue = null; // partial outage with /judge still available
+  chat(28, { group_id: 30001, addressed: true });
+  await until(() => state().lastSkip?.group_id === '30001' && state().lastSkip?.blocked === 'cooldown');
+  chat(29, { group_id: 30002, addressed: true });
+  await until(() => state().lastSkip?.group_id === '30002' && state().lastSkip?.blocked === 'global_hour_limit');
+  const sharedTriggers = state().triggers.length;
+  chat(35, { group_id: 30003, addressed: true });
+  await until(() => queue().length === 8 && state().groups['30003']?.triggers?.length === 1);
+  assert.equal(queue()[7].group_id, '30003');
+  assert.equal(state().triggers.length, sharedTriggers);
+  failJudge = true;
+  dm(30, 6);
+  await until(() => state().lastSkip?.user_id === '6' && state().lastSkip?.blocked === 'private_hour_limit');
+  push(ban(2, { duration: 120 }));
+  await until(() => state().lastSkip?.reason === 'group_ban' && state().lastSkip?.blocked === 'offline_no_proactive');
+  assert.equal(queue().length, 8);
 });
 
 test('name candidates are resolved by Laya before waking', async (t) => {

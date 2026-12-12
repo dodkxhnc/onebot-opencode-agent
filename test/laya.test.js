@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { assessTopic, decisionPrompt, hasNameCandidate, nicknameAliases, LayaObserver, LayaClient } from '../src/laya.js';
 
 test('nickname abbreviations are candidates, without one-character overmatching', () => {
@@ -46,6 +47,29 @@ test('observer bounds context, debounces, invalidates stale reviews and suppress
 test('missing socket gives bounded unavailable result without disrupting chat', async () => {
   const client = new LayaClient({ socketPath: '/nonexistent/laya.sock', timeoutMs: 50 });
   assert.equal(await client.judge('测试'), null);
+  assert.equal(client.status().available, false);
+});
+
+test('fatigue uses its own endpoint and rejects invalid or timed-out decisions', async (t) => {
+  const inputs = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { text } = JSON.parse(body);
+    inputs.push([req.method, req.url, text]);
+    if (text === 'timeout') return;
+    if (text === 'invalid') return res.end(JSON.stringify({ fatigue: 'unknown' }));
+    res.end(JSON.stringify({ fatigue: 'winding_down', probabilities: { fresh: 0.1, winding_down: 0.8, tired: 0.1 }, elapsedMs: 25 }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = new LayaClient({ host: '127.0.0.1', port: server.address().port, timeoutMs: 500 });
+  assert.deepEqual(await client.judgeFatigue('聊了几轮'), {
+    fatigue: 'winding_down', probabilities: { fresh: 0.1, winding_down: 0.8, tired: 0.1 }, elapsedMs: 25,
+  });
+  assert.deepEqual(inputs[0], ['POST', '/fatigue', '聊了几轮']);
+  assert.equal(await client.judgeFatigue('invalid'), null);
+  assert.equal(await client.judgeFatigue('timeout'), null);
   assert.equal(client.status().available, false);
 });
 

@@ -58,22 +58,71 @@ export class LayaClient {
     this.queue = Promise.resolve();
   }
   status() { return { configured: Boolean(this.socketPath || (this.host && this.port)), ...this.metrics }; }
-  judge(text) { return this.request(text); }
+  judge(text, { trigger } = {}) { return this.request(text, 'topic', trigger); }
+  judgeFatigue(text) { return this.request(text, 'fatigue'); }
   judgeAddress(input) { return this.request(JSON.stringify(input), 'address'); }
   judgeFriendRelation(input) { return this.request(typeof input === 'string' ? input : JSON.stringify(input), 'friend'); }
   judgeBotStyle(input) { return this.request(typeof input === 'string' ? input : JSON.stringify(input), 'bot_style'); }
-  async request(text, task = 'topic') {
+  async judgeAiVibe(texts, { mode = 'hybrid', includePerMsg = false, timeoutMs = null } = {}) {
+    if (!this.socketPath && !(this.host && this.port)) return null;
+    const list = Array.isArray(texts)
+      ? texts.map((t) => String(t ?? '').trim().slice(0, 400)).filter(Boolean).slice(0, 60)
+      : [String(texts ?? '').trim().slice(0, 400)].filter(Boolean);
+    if (!list.length) return null;
+    const run = async () => {
+      const started = Date.now();
+      this.metrics.calls++;
+      try {
+        const value = await new Promise((resolve, reject) => {
+          const body = JSON.stringify({
+            texts: list,
+            mode: mode === 'emb' ? 'emb' : 'hybrid',
+            include_per_msg: Boolean(includePerMsg),
+          });
+          const target = this.socketPath ? { socketPath: this.socketPath } : { host: this.host, port: this.port };
+          const request = http.request({
+            ...target,
+            path: '/ai-vibe',
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+          }, (response) => {
+            let data = '';
+            response.on('data', (chunk) => { data += chunk; if (data.length > 64000) request.destroy(new Error('Response too large')); });
+            response.on('error', reject);
+            response.on('end', () => {
+              try {
+                if (response.statusCode !== 200) throw new Error('Laya ai-vibe unavailable');
+                resolve(JSON.parse(data));
+              } catch (error) { reject(error); }
+            });
+          });
+          const timer = setTimeout(() => request.destroy(new Error('Laya timeout')), timeoutMs || Math.max(this.timeoutMs, 8000));
+          request.on('close', () => clearTimeout(timer));
+          request.on('error', reject);
+          request.end(body);
+        });
+        if (!Number.isFinite(Number(value?.overall_ai_pct))) throw new Error('Invalid ai-vibe response');
+        this.metrics.available = true;
+        this.metrics.lastLatencyMs = Date.now() - started;
+        return value;
+      } catch {
+        this.metrics.failures++;
+        return null;
+      }
+    };
+    const result = this.queue.then(run, run);
+    this.queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+  async request(text, task, trigger) {
     if (!this.socketPath && !(this.host && this.port)) return null;
     const run = async () => {
       const started = Date.now();
       this.metrics.calls++;
       try {
-        const endpoint = task === 'address' ? '/address'
-          : task === 'friend' ? '/friend'
-            : task === 'bot_style' ? '/bot-style'
-              : '/judge';
+        const endpoint = { address: '/address', friend: '/friend', bot_style: '/bot-style', fatigue: '/fatigue' }[task] || '/judge';
         const value = await new Promise((resolve, reject) => {
-        const body = JSON.stringify({ text: String(text).slice(-4000) });
+        const body = JSON.stringify({ text: String(text).slice(-4000), trigger });
         const target = this.socketPath ? { socketPath: this.socketPath } : { host: this.host, port: this.port };
         const request = http.request({ ...target, path: endpoint, method: 'POST',
           headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (response) => {
@@ -96,6 +145,8 @@ export class LayaClient {
           if (!['related', 'uncertain', 'none'].includes(value.relation)) throw new Error('Invalid decision');
         } else if (task === 'bot_style') {
           if (!['obvious_bot', 'uncertain', 'human'].includes(value.style)) throw new Error('Invalid decision');
+        } else if (task === 'fatigue') {
+          if (!['fresh', 'winding_down', 'tired'].includes(value.fatigue)) throw new Error('Invalid fatigue decision');
         } else if (!['ordinary', 'history', 'contentious', 'urgent'].includes(value.topic) || typeof value.candidate !== 'boolean' || !Number.isFinite(value.sensitivity)) {
           throw new Error('Invalid decision');
         }
@@ -103,6 +154,13 @@ export class LayaClient {
         this.metrics.lastLatencyMs = Date.now() - started;
         if (task === 'address') return { addressed: value.addressed };
         if (task === 'friend') return { relation: value.relation };
+        if (task === 'fatigue') {
+          const probabilities = Object.fromEntries(['fresh', 'winding_down', 'tired'].flatMap((key) => {
+            const probability = value.probabilities?.[key];
+            return Number.isFinite(probability) && probability >= 0 && probability <= 1 ? [[key, probability]] : [];
+          }));
+          return { fatigue: value.fatigue, probabilities, elapsedMs: Number.isFinite(value.elapsedMs) ? value.elapsedMs : null };
+        }
         if (task === 'bot_style') {
           return {
             style: value.style,

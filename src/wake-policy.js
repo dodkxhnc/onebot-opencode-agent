@@ -1,32 +1,25 @@
 import { messageText, hasBotMention, replyTarget } from './snowluma.js';
 import { RISK_DEFAULTS, riskProbability } from './wake-risk.js';
 import { BOT_STYLE_DEFAULTS } from './bot-style.js';
+import { GROUP_BAN_REASON, GROUP_BAN_MAX_AGE_MS, groupMuteBlock } from './group-notices.js';
 
 // Reasons that mean someone spoke to the bot on purpose.
 export const DIRECT_REASONS = new Set(['mention', 'reply_to_me', 'name', 'private_message']);
 
-// Wake rules are deliberately cheap and deterministic; Laya only supplies a hint.
 export const WAKE_DEFAULTS = {
   contextMax: 24,
   contextTtlMs: 45 * 60_000,
-  activeWindowMs: 10 * 60_000,
   reviewDelayMs: 20_000,
-  reviewIntervalMs: 60_000,
   gatherMs: 8_000,
   questionWindowMs: 3 * 60_000,
   questionMaxChars: 16,
-  lowProbability: 0.04,
-  lowProbabilityMinMessages: 3,
+  // Legacy policy keys are consulted only by the offline safety net.
   globalHourLimit: 8,
-  globalLowProbHourLimit: 2,
+  groupBanActivityMs: 2 * 60_000,
   cooldowns: {
     mention: 20_000,
     reply_to_me: 20_000,
     name: 30_000,
-    private_message: 6_000,
-    answer_question: 4 * 60_000,
-    laya_candidate: 20 * 60_000,
-    low_prob: 90 * 60_000,
   },
   private: {
     enabled: true,
@@ -86,7 +79,7 @@ function previousQuestion(latest, group, now, policy) {
   const earlier = (group?.context || []).filter((m) => m.seq < latest.seq);
   const mine = [...earlier].reverse().find((m) => m.self);
   if (!mine || now - mine.at > policy.questionWindowMs || !isQuestion(mine.text)) return null;
-  const between = earlier.filter((m) => !m.self && m.seq > mine.seq);
+  const between = earlier.filter((m) => !m.self && !m.notice_type && m.seq > mine.seq);
   return between.length <= 2 ? mine : null;
 }
 
@@ -95,10 +88,9 @@ function previousQuestion(latest, group, now, policy) {
 // block of three chances multiplies the drop, never the reward.
 export function classifyTrigger({ latest, group, policy = WAKE_DEFAULTS, now = Date.now(),
   selfIds = new Set(), laya = null, nameHit = false, random = Math.random, risk = null }) {
-  if (!latest || latest.self) return null;
+  if (!latest || latest.self || latest.notice_type) return null;
   const riskPolicy = policy.risk || RISK_DEFAULTS;
   const chance = riskProbability(1, risk, riskPolicy);
-  const lowChance = riskProbability(policy.lowProbability, risk, riskPolicy);
   const hit = (reason, priority) => (chance >= 1 || random() < chance ? { reason, priority } : null);
   if (latest.addressed) return hit('mention', 'high');
   if (latest.replyTo && selfIds.has(String(latest.replyTo))) return hit('reply_to_me', 'high');
@@ -119,36 +111,38 @@ export function classifyTrigger({ latest, group, policy = WAKE_DEFAULTS, now = D
   if (laya?.candidate && laya.topic === 'ordinary' && laya.sensitivity === 0) {
     return hit('laya_candidate', 'medium');
   }
-  if (laya && laya.sensitivity > 0) return null;
-  const active = countRecent(group, now - policy.activeWindowMs);
-  if (active >= policy.lowProbabilityMinMessages && random() < lowChance) {
-    return { reason: 'low_prob', priority: 'low' };
-  }
   return null;
 }
 
-export function cooldownBlock({ reason, group, now = Date.now(), recentTriggers = [],
-  lowProbTriggers = [], policy = WAKE_DEFAULTS }) {
-  const window = policy.cooldowns[reason] ?? 0;
-  const last = reason === 'low_prob' ? group?.lastLowProbAt : group?.lastTriggerAt;
-  if (last && now - last < window) return 'cooldown';
-  if (reason === 'low_prob') {
-    const recentLow = lowProbTriggers.filter((at) => now - at < 3_600_000).length;
-    if (recentLow >= policy.globalLowProbHourLimit) return 'global_low_prob_limit';
-  }
-  // The hourly budget throttles autonomous chatter, never a direct address:
-  // being @-ed or answered deserves a reply even in a busy hour.
-  if (DIRECT_REASONS.has(reason)) return null;
-  if (recentTriggers.filter((at) => now - at < 3_600_000).length >= policy.globalHourLimit) return 'global_hour_limit';
+export function offlineWakeBlock({ reason, chat, now = Date.now(), recentTriggers = [], policy = WAKE_DEFAULTS, isolatedQuota = false }) {
+  if (!DIRECT_REASONS.has(reason)) return 'offline_no_proactive';
+  const privateChat = reason === 'private_message';
+  const defaults = privateChat ? WAKE_DEFAULTS.private.cooldownMs : WAKE_DEFAULTS.cooldowns[reason];
+  const requested = Number(privateChat ? policy.private.cooldownMs : policy.cooldowns[reason]);
+  const window = Number.isFinite(requested) ? Math.max(defaults, requested) : defaults;
+  if (chat.lastTriggerAt && now - chat.lastTriggerAt < window) return 'cooldown';
+  const limit = privateChat ? WAKE_DEFAULTS.private.hourLimit : WAKE_DEFAULTS.globalHourLimit;
+  const configured = Number(privateChat ? policy.private.hourLimit : policy.globalHourLimit);
+  const cap = Number.isFinite(configured) ? (isolatedQuota && !privateChat ? configured : Math.min(limit, configured)) : limit;
+  if (recentTriggers.filter((at) => now - at < 3_600_000).length >= cap) return privateChat ? 'private_hour_limit' : 'global_hour_limit';
   return null;
+}
+
+export function groupBanOpportunity({ notice, group, botId, policy = WAKE_DEFAULTS, now = Date.now() }) {
+  if (!policy || policy.muted || policy.enabled === false || !groupBanEnabled(policy) || groupMuteBlock(group, now)) return false;
+  if (notice.type !== GROUP_BAN_REASON || notice.subtype !== 'ban' || notice.userId === '0'
+    || !botId || notice.userId === String(botId) || now - notice.at > GROUP_BAN_MAX_AGE_MS) return false;
+  return group.context.some((m) => !m.self && !m.notice_type && m.user_id === notice.userId
+    && m.at >= notice.at - policy.groupBanActivityMs && m.at <= now);
+}
+
+export function groupBanEnabled(policy) {
+  // An old explicit opt-out remains an opt-out; positive values no longer represent chances.
+  return policy.groupBanEnabled ?? !(Number(policy.groupBanProbability) <= 0);
 }
 
 export function mergeIncrement(group, cursor) {
   return (group?.context || []).filter((m) => !m.self && m.seq > (cursor || 0));
-}
-
-export function countRecent(group, since) {
-  return (group?.context || []).filter((m) => !m.self && (m.at || 0) >= since).length;
 }
 
 export function describeMessage(message) {

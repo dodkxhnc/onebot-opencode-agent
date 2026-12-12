@@ -154,7 +154,7 @@ test('formatWakePrompt renders bot_style tags only for flagged speakers', () => 
     n: 7,
     at: Date.now(),
     chat_type: 'group',
-    group_id: '100000001',
+    group_id: '30001',
     reason: 'mention',
     context: [],
     new: [
@@ -172,6 +172,40 @@ test('analyzeMessageStyle skips commands and bare URLs', () => {
   assert.equal(analyzeMessageStyle('/sleep 5m').skipped, true);
   assert.equal(analyzeMessageStyle('https://example.com/abc').skipped, true);
   assert.equal(summarizeUserStyle([]).combinedScore, 0);
+});
+
+test('declared bot nicknames and leaked CoT immediately mark bot without false-flagging human owners', () => {
+  const store = emptyBotStyleStore();
+  const now = Date.now();
+
+  const p1 = recordStyleSample(store, {
+    userId: '900002',
+    name: '示例Bot（主人10003）',
+    text: '不注入才安全这事听着像免责声明',
+    at: now,
+  });
+  assert.equal(p1.status, 'bot');
+  assert.equal(p1.verdictSource, 'declared_bot_name');
+  assert.equal(effectiveBotStatus('900002', p1, BOT_STYLE_DEFAULTS, now), 'bot');
+  assert.equal(shouldCheckBotStyle('900002', p1, BOT_STYLE_DEFAULTS, now), false);
+
+  const p2 = recordStyleSample(store, {
+    userId: '900003',
+    name: '测试账号',
+    text: '【我需要回复什么：顺一句就行】【我为什么想回复：被点名了】',
+    at: now,
+  });
+  assert.equal(p2.status, 'bot');
+  assert.equal(p2.verdictSource, 'cot_leak');
+
+  const humanOwner = recordStyleSample(store, {
+    userId: '10003',
+    name: '群友(示例Bot报故障找我)',
+    text: '笑死，真假',
+    at: now,
+  });
+  assert.equal(humanOwner.status, 'human');
+  assert.equal(effectiveBotStatus('10003', humanOwner, BOT_STYLE_DEFAULTS, now), 'human');
 });
 
 test('daemon calls Laya /bot-style, enforces configurable mode, and respects live bot-mark CLI', async (t) => {
@@ -202,6 +236,7 @@ test('daemon calls Laya /bot-style, enforces configurable mode, and respects liv
       res.setHeader('content-type', 'application/json');
       if (req.url === '/bot-style') return res.end(JSON.stringify({ style: 'obvious_bot' }));
       if (req.url === '/address') return res.end(JSON.stringify({ addressed: 'bot' }));
+      if (req.url === '/fatigue') return res.end(JSON.stringify({ fatigue: 'fresh' }));
       return res.end(JSON.stringify({ topic: 'ordinary', sensitivity: 0, candidate: true }));
     });
   });

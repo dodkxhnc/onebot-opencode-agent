@@ -27,7 +27,7 @@ function fakeClient({ known = [], fail = false } = {}) {
       calls.push({ action, params });
       if (action === 'get_msg') {
         if (fail || !known.includes(params.message_id)) throw new Error('message not found');
-        return { message_id: params.message_id, time: 1795872811 };
+        return { message_id: params.message_id, time: 1_800_000_000 };
       }
       if (action === 'send_group_msg' || action === 'send_private_msg') return { message_id: nextId++ };
       throw new Error(`unexpected action ${action}`);
@@ -49,20 +49,20 @@ const TINY_PNG = Buffer.from(
 test('reply uses the numeric message id after confirming it exists', async () => {
   const { directory, ledgerFile } = tempLedger();
   try {
-    const client = fakeClient({ known: [-1849549331] });
+    const client = fakeClient({ known: [-40001] });
     const receipt = await sendGroupText(
-      { group_id: '300002', key: 'k-quote', text: '在', reply_to: '-1849549331' },
+      { group_id: '300002', key: 'k-quote', text: '在', reply_to: '-40001' },
       { client, ledgerFile },
     );
     const get = client.calls.find((call) => call.action === 'get_msg');
-    assert.deepEqual(get.params, { message_id: -1849549331 });
+    assert.deepEqual(get.params, { message_id: -40001 });
     const send = client.calls.find((call) => call.action === 'send_group_msg');
     assert.deepEqual(send.params.message, [
-      { type: 'reply', data: { id: '-1849549331' } },
+      { type: 'reply', data: { id: '-40001' } },
       { type: 'text', data: { text: '在' } },
     ]);
     assert.equal(receipt.status, 'sent');
-    assert.equal(receipt.reply_to, '-1849549331');
+    assert.equal(receipt.reply_to, '-40001');
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -71,7 +71,7 @@ test('reply uses the numeric message id after confirming it exists', async () =>
 test('an unresolvable quote target is rejected before anything is sent', async () => {
   const { directory, ledgerFile } = tempLedger();
   try {
-    const client = fakeClient({ known: [-1849549331] });
+    const client = fakeClient({ known: [-40001] });
     await assert.rejects(
       sendGroupText({ group_id: '300002', key: 'k-bad-quote', text: '在', reply_to: '46496' }, { client, ledgerFile }),
       /Reply target 46496 not found/,
@@ -86,8 +86,8 @@ test('an unresolvable quote target is rejected before anything is sent', async (
 test('a verified quote is not resent when the same key repeats', async () => {
   const { directory, ledgerFile } = tempLedger();
   try {
-    const client = fakeClient({ known: [-1849549331] });
-    const input = { group_id: '300002', key: 'k-once', text: '在', reply_to: '-1849549331' };
+    const client = fakeClient({ known: [-40001] });
+    const input = { group_id: '300002', key: 'k-once', text: '在', reply_to: '-40001' };
     await sendGroupText(input, { client, ledgerFile });
     const again = await sendGroupText(input, { client, ledgerFile });
     assert.equal(again.duplicate, true);
@@ -95,6 +95,21 @@ test('a verified quote is not resent when the same key repeats', async () => {
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('a mute between bubbles stops the remaining QQ writes without recording a send failure', async (t) => {
+  const { directory, ledgerFile } = tempLedger();
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const client = fakeClient();
+  const input = { group_id: '300002', key: 'mute-between', texts: ['第一句', '第二句'] };
+  let muted = false;
+  const options = { client, ledgerFile, groupBlock: () => muted && 'group_muted', sleep: async () => { muted = true; } };
+  assert.deepEqual(await sendGroupText(input, options), { ok: false, blocked: 'group_muted', sent_count: 1 });
+  assert.deepEqual(client.calls.map((c) => c.action), ['send_group_msg']);
+  assert.deepEqual(ledgerLines(ledgerFile).map((line) => line.status), ['uncertain', 'sent', 'blocked']);
+  muted = false;
+  assert.equal((await sendGroupText(input, options)).duplicate, true);
+  assert.equal(client.calls.length, 1);
 });
 
 test('a plain message skips the quote lookup', async () => {
@@ -112,13 +127,13 @@ test('a plain message skips the quote lookup', async () => {
 test('texts sends multiple bubbles with pacing, quoting only the first, and deduplicates by key', async () => {
   const { directory, ledgerFile } = tempLedger();
   try {
-    const client = fakeClient({ known: [-1849549331] });
+    const client = fakeClient({ known: [-40001] });
     const delays = [];
     const input = {
       group_id: '300002',
       key: 'k-multi',
       texts: ['早早早～', '一大早群里就这么热闹呀', '我蹲旁边看你们聊hh'],
-      reply_to: '-1849549331',
+      reply_to: '-40001',
     };
     const receipt = await sendGroupText(input, {
       client,
@@ -135,7 +150,7 @@ test('texts sends multiple bubbles with pacing, quoting only the first, and dedu
     const sends = client.calls.filter((c) => c.action === 'send_group_msg');
     assert.equal(sends.length, 3);
     assert.deepEqual(sends[0].params.message, [
-      { type: 'reply', data: { id: '-1849549331' } },
+      { type: 'reply', data: { id: '-40001' } },
       { type: 'text', data: { text: '早早早～' } },
     ]);
     assert.deepEqual(sends[1].params.message, [{ type: 'text', data: { text: '一大早群里就这么热闹呀' } }]);
