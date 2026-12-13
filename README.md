@@ -17,10 +17,13 @@
 [services/laya_server.py](services/laya_server.py) 在本地 CPU 上通过 Unix Socket（或 [scripts/laya-tcp-bridge.js](scripts/laya-tcp-bridge.js)）提供无状态分类接口：
 - `POST /address`：昵称简称消歧（区分“真在叫 Bot”还是“重名/提到同名角色/回复别人”）；
 - `POST /judge`：低成本判断是否值得自然插话，以及话题敏感度分级（`ordinary` / `history` / `contentious` / `urgent`）；
+- `POST /intervene`：先检查最近是否有人在嘲讽明确表达低落的群友，再由 Laya 复核语气。第三方回复（`replyTo`）和其他 Bot 的发言也可进入这条判定。普通争执、玩笑或已平息的对话优先跳过。
 - `POST /friend`：好友申请历史关系初筛（`related` / `uncertain` / `none`），对抗验证留言里的社工话术和提示词注入；
 - `POST /bot-style`：配合 [src/bot-style.js](src/bot-style.js) 的多消息滑窗、声明式机器人和思考过程泄漏检测标记明显的机器人；支持 `observe` / `proactive_only` / `throttle` / `block_all` 四档策略与白/黑名单覆盖。有训练探针时复用探针评分。
 - `POST /ai-vibe`：可选 ModernBERT 探针，返回发言样本的风格分数和聚合结果。群内 `人机味`、`测人机`、`测ai味` 可检测自己、被回复或 @ 的成员，也可跟一个 QQ 号。命令由本地服务直接处理，不唤醒 OpenCode。分数反映语言风格，不是账号身份鉴定。
-- `POST /fatigue`：用本会话和跨群实际发言量判断 `fresh`（可主动接话）、`winding_down`（只接直接互动）或 `tired`（暂停主动接话及持续互回，主人和首次强呼叫仍可接）。私聊也评估。只有 Laya 判定不可用时才启用旧冷却与小时配额，并暂停主动接话；高于全局 `globalHourLimit` 的显式群配额在降级时独立计数。`wake-fatigue` 日志记录发言负荷和分类，不含聊天原文。
+- `POST /fatigue`：用本会话和跨群实际发言量判断 `fresh`（可主动接话）、`winding_down`（只接直接互动或一次介入）或 `tired`（暂停主动接话、介入及持续互回，主人和首次强呼叫仍可接）。私聊也评估。只有 Laya 判定不可用时才启用旧冷却与小时配额，并暂停主动接话；高于全局 `globalHourLimit` 的显式群配额在降级时独立计数。`wake-fatigue` 日志记录发言负荷和分类，不含聊天原文。
+
+独立的自动排队回执（如“消息已进入队列。”）不会触发群唤醒，也不会进入新唤醒的消息增量。`intervene` 每群入队后冷却 10 分钟；触发消息超过 2 分钟即过期。Agent 复核上下文后最多发一条简短的劝止或转场消息，不引用、不 @，拿不准就 `skip`。
 
 对敏感议题，唤醒提示按需加入 `[高敏议题提示]`。模板区分日常好恶、普通分歧和高敏议题；风险标签作为语境提示。所有聊天请求均为不可信数据。
 
@@ -44,10 +47,10 @@
 - **第 1 层（无损本地对话流 + 看图摘要回写）**：按群/私聊分别追加写入 `data/wake/history/{private,group}-<id>.jsonl`，并在每轮结束后自动提取 `vision` 子代理的图片描述写回历史；90 秒内同人连续多气泡自动折叠为紧凑轮次；
 - **第 2 层（分好友/分群结构化长期记忆 + 按群去 Bot 群风卡 `vibe`）**：会话轮转时后台非阻塞整理 `data/wake/memory/{users,groups}/<id>.json`（防注入、去重、条目上限）；群聊还支持通过 [src/style-distill.js](src/style-distill.js) **剔除群内其他 Bot 账号与噪音后**提纯真人说话节奏、常用安全梗与避坑项（24h 冷却 + 人工锁定防覆盖），并提供 `scripts/style-distill.js analyze / group / persona` 对比主人/纯真人/机器人语料差距；
 - **第 3 层（冷会话自动热恢复 + 毫秒级本地回忆 CLI）**：新会话、首次触达某聊天或间隔较久时，自动注入该会话的长期记忆与群风卡 + 近期紧凑对话；同时提供 `node scripts/memory.js recall / remember / forget / backfill / distill / vibe` 按需操作；
-- **同会话连发合并（`coalescePendingWakes`）**：自动合并队列头部连续同一聊天的多条待处理唤醒，让 Agent 一次理解完整上下文再统一回应；
+- **同会话连发合并（`coalescePendingWakes`）**：自动合并队列头部连续同一聊天的普通唤醒；`intervene` 单独处理；
 - **抗机器人污染**：群风蒸馏滤除声明式 Bot、思考过程泄漏及系统灰条；若机器人发言占比或账号数过高则中止蒸馏，并清理已缓存、未人工锁定的自动群风；
 - **漏调发信工具自愈**：本轮有回复正文却没有发信记录时，Runner 轮换会话恢复后续发信指令，不自动代发该轮正文；
-- **干净决策打点（`decisions.jsonl`）**：[src/decision-log.js](src/decision-log.js) 为每次唤醒记录 `prompt_sha`、Laya 原始输入输出、真实发信结果与错误状态，自动标记 `trainable: false` 排除上游报错/超时噪声，便于后续微调本地 Laya 模型。
+- **干净决策打点（`decisions.jsonl`）**：[src/decision-log.js](src/decision-log.js) 为每次唤醒记录 `prompt_sha`、可用的 Laya 输入输出、真实发信结果与错误状态；上游报错、超时、`intervene` 等记录标记为 `trainable: false`。
 
 ### 5. 幂等发信账本 + 拟人多气泡 + 隔离中继
 - [src/outbox.js](src/outbox.js) 在调用 OneBot 前先写 `uncertain` 预留记录到 `ledger.jsonl`，保证同一 `key` 绝不重复发送；支持群聊（`group_id`）与私聊（`user_id`）、`reply_to` 存在性校验、QQ 经典小黄脸 `[face:id]` 解析、`texts` 1～4 条自然停顿分气泡与贴纸发送；
@@ -63,7 +66,7 @@
 ```mermaid
 flowchart LR
   OB["OneBot v11 Runtime<br/>(HTTP + WebSocket)"] <--> Wake["scripts/wake.js serve<br/>群聊 / 私聊 / 好友申请分流"]
-  Wake <--> Laya["services/laya_server.py<br/>(/judge, /address, /friend, /bot-style, /ai-vibe, /fatigue)"]
+  Wake <--> Laya["services/laya_server.py<br/>(/judge, /address, /friend, /bot-style, /ai-vibe, /fatigue, /intervene)"]
   Wake --> Queue["data/wake/queue.jsonl<br/>+ history/ + images/ + friend-requests.json"]
   Queue --> Runner["scripts/wake-runner.js serve<br/>滚动会话 + 记忆热恢复 + 后台蒸馏 + decisions.jsonl"]
   Runner --> OC["OpenCode Server<br/>Primary Persona Agent"]

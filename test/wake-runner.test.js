@@ -12,8 +12,25 @@ import {
   shouldRotateSession,
   ensureHealthySession,
 } from '../src/wake-runner.js';
+import { buildDecisionRecord } from '../src/decision-log.js';
 
-test('runner drops a previously queued muted wake and keeps gray-bar outcomes out of decisions.jsonl', { timeout: 10_000 }, async (t) => {
+test('intervention stays one-shot and is excluded from ordinary judge training', () => {
+  const ambient = { n: 1, group_id: '20001', reason: 'laya_candidate', at: Date.now(),
+    laya: { task: 'judge', input: '普通群聊', output: { candidate: true, topic: 'ordinary', sensitivity: 0 } }, new: [] };
+  const intervention = { n: 2, group_id: '20001', reason: 'intervene', at: Date.now(),
+    intervention: { intervene: true, score: 0.7 }, new: [] };
+  assert.deepEqual(coalescePendingWakes([ambient, intervention]).mergedNs, [1]);
+  assert.deepEqual(coalescePendingWakes([intervention, { ...ambient, n: 3 }]).mergedNs, [2]);
+  assert.match(formatWakePrompt(intervention), /横插一句.*最多发一条.*已有人叫停.*skip/u);
+  assert.doesNotMatch(formatWakePrompt(ambient), /横插一句/u);
+  const record = buildDecisionRecord({ entry: intervention, ledgerSummary: { sent: 1 } });
+  assert.equal(record.outcome, 'replied');
+  assert.equal(record.trainable, false);
+  assert.equal(record.laya, null);
+  assert.deepEqual(buildDecisionRecord({ entry: ambient }).laya, ambient.laya);
+});
+
+test('runner drops stale interventions and muted wakes, and logs gray-bar outcomes separately', { timeout: 10_000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snow-notice-runner-'));
   const cli = path.join(dir, 'api');
   const prompts = path.join(dir, 'prompts.jsonl');
@@ -27,8 +44,9 @@ console.log(JSON.stringify({ data }));
   const group = { at: now, chat_type: 'group', new: [] };
   fs.writeFileSync(path.join(dir, 'queue.jsonl'), [
     { ...group, n: 1, id: 'muted', reason: 'mention', group_id: '30001' },
-    { ...group, n: 2, id: 'gray-bar', reason: 'group_ban', group_id: '30002', notice_at: now, trigger_notice_id: 'notice:2',
-      new: [{ id: 'notice:2', notice_type: 'group_ban', text: '小张被禁言 10分钟' }] },
+    { ...group, n: 2, id: 'expired', reason: 'intervene', group_id: '20001', trigger_at: now - 121_000 },
+    { ...group, n: 3, id: 'gray-bar', reason: 'group_ban', group_id: '30002', notice_at: now, trigger_notice_id: 'notice:3',
+      new: [{ id: 'notice:3', notice_type: 'group_ban', text: '小张被禁言 10分钟' }] },
   ].map((row) => JSON.stringify(row)).join('\n') + '\n');
   fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ groups: { 30001: { mutedUntil: now + 60_000 } } }));
   const runner = spawn(process.execPath, [path.resolve(import.meta.dirname, '../scripts/wake-runner.js'), 'serve'], {
@@ -54,7 +72,10 @@ console.log(JSON.stringify({ data }));
   assert.equal(sent.length, 1);
   assert.match(sent[0].text, /系统灰条.*小张被禁言/);
   assert.equal(JSON.parse(fs.readFileSync(journal, 'utf8')).trainable, false);
-  assert.equal(fs.existsSync(path.join(dir, 'decisions.jsonl')), false);
+  const decision = JSON.parse(fs.readFileSync(path.join(dir, 'decisions.jsonl'), 'utf8'));
+  assert.equal(decision.reason, 'intervene');
+  assert.equal(decision.outcome, 'stale_skipped');
+  assert.equal(decision.trainable, false);
 });
 
 test('formatWakePrompt produces compact readable prompt with image path and fresh session context', () => {

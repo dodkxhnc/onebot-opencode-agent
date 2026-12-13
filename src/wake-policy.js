@@ -44,6 +44,38 @@ export const WAKE_DEFAULTS = {
 const trimmed = (value, size) => String(value ?? '').trim().slice(0, size);
 
 const ACKNOWLEDGEMENT = /^(?:谢谢|谢了|多谢|感谢|好的?|好滴|好吧|嗯+|哦+|噢+|收到|了解|ok|okay|行|可以|确实|哈哈+|嘿嘿+|笑死|牛逼?|666+|thx|thanks|晚安|早安|早|对|是|没有|没事)[。.!！~～\s]*$/iu;
+const SERVICE_RECEIPT = /^(?:[⏳⌛⚙]\ufe0f?\s*)?(?:系统服务重启中[，,。…\s]*)?消息已(?:进入队列|排队)(?:[，,]\s*(?:服务)?恢复后(?:将)?自动处理)?[。！!…\s]*$/u;
+const INTERVENTION_WINDOW_MS = 4 * 60_000;
+const INTERVENTION_COOLDOWN_MS = 10 * 60_000;
+export const INTERVENTION_MAX_AGE_MS = 2 * 60_000;
+// Keep in sync with the first-stage distress cues in services/laya_server.py.
+const DISTRESS_CUE = /吓人|害怕|担惊|怕[的是成得]|恐[惧怖]|好怕|心里.{0,5}[凉慌堵]|疏远|伤心|难受|难过|委屈|焦虑|崩溃|想哭|失眠|撑不住|睡不着|在抖|发抖|(?:一宿|一夜|整晚)没睡/u;
+
+export function isServiceReceipt(message) {
+  return !message.notice_type && !message.addressed && !message.replyTo && !message.kinds?.length
+    && SERVICE_RECEIPT.test(message.text?.trim());
+}
+
+export function interventionCoolingDown(group, now = Date.now()) {
+  return Boolean(group.lastInterventionAt && now - group.lastInterventionAt < INTERVENTION_COOLDOWN_MS);
+}
+
+export function formatInterventionInput(recent, now = Date.now()) {
+  const turns = recent.filter((m) => m.user_id && m.text.trim() && now - m.at <= INTERVENTION_WINDOW_MS);
+  const peers = turns.filter((m) => !m.self);
+  if (!turns.length || turns.at(-1) !== recent.at(-1) || turns.at(-1).self
+    || new Set(peers.map((m) => m.user_id)).size < 2 || !peers.some((m) => DISTRESS_CUE.test(m.text))) return null;
+  const speakers = new Map();
+  for (const { user_id, self } of turns) {
+    if (!speakers.has(user_id)) speakers.set(user_id, self ? '本机' : `群友${speakers.size + 1}`);
+  }
+  const quoted = new Map(turns.map((m) => [m.id, speakers.get(m.user_id)]));
+  const text = turns.map((m) => {
+    const target = m.replyTo && (quoted.get(m.replyTo) || '未知');
+    return `${speakers.get(m.user_id)}${target ? `（回复${target}）` : ''}：${m.text.replace(/\s+/gu, ' ').slice(0, 250)}`;
+  }).join('\n');
+  return { text, turns };
+}
 
 export function isAcknowledgement(text) {
   return ACKNOWLEDGEMENT.test(trimmed(text, 100));
@@ -79,7 +111,7 @@ function previousQuestion(latest, group, now, policy) {
   const earlier = (group?.context || []).filter((m) => m.seq < latest.seq);
   const mine = [...earlier].reverse().find((m) => m.self);
   if (!mine || now - mine.at > policy.questionWindowMs || !isQuestion(mine.text)) return null;
-  const between = earlier.filter((m) => !m.self && !m.notice_type && m.seq > mine.seq);
+  const between = earlier.filter((m) => !m.self && !m.notice_type && !isServiceReceipt(m) && m.seq > mine.seq);
   return between.length <= 2 ? mine : null;
 }
 
@@ -88,14 +120,14 @@ function previousQuestion(latest, group, now, policy) {
 // block of three chances multiplies the drop, never the reward.
 export function classifyTrigger({ latest, group, policy = WAKE_DEFAULTS, now = Date.now(),
   selfIds = new Set(), laya = null, nameHit = false, random = Math.random, risk = null }) {
-  if (!latest || latest.self || latest.notice_type) return null;
+  if (!latest || latest.self || latest.notice_type || isServiceReceipt(latest)) return null;
   const riskPolicy = policy.risk || RISK_DEFAULTS;
   const chance = riskProbability(1, risk, riskPolicy);
   const hit = (reason, priority) => (chance >= 1 || random() < chance ? { reason, priority } : null);
   if (latest.addressed) return hit('mention', 'high');
   if (latest.replyTo && selfIds.has(String(latest.replyTo))) return hit('reply_to_me', 'high');
   if (nameHit) return hit('name', 'high');
-  // A reply aimed at someone else is that person's conversation, not an opening for us.
+  // Third-party replies are not ordinary openings; intervention is evaluated separately.
   if (latest.replyTo && !selfIds.has(String(latest.replyTo))) return null;
   const question = previousQuestion(latest, group, now, policy);
   if (question && laya?.candidate && latest.text.length <= policy.questionMaxChars) {
@@ -132,7 +164,7 @@ export function groupBanOpportunity({ notice, group, botId, policy = WAKE_DEFAUL
   if (!policy || policy.muted || policy.enabled === false || !groupBanEnabled(policy) || groupMuteBlock(group, now)) return false;
   if (notice.type !== GROUP_BAN_REASON || notice.subtype !== 'ban' || notice.userId === '0'
     || !botId || notice.userId === String(botId) || now - notice.at > GROUP_BAN_MAX_AGE_MS) return false;
-  return group.context.some((m) => !m.self && !m.notice_type && m.user_id === notice.userId
+  return group.context.some((m) => !m.self && !m.notice_type && !isServiceReceipt(m) && m.user_id === notice.userId
     && m.at >= notice.at - policy.groupBanActivityMs && m.at <= now);
 }
 

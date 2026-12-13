@@ -59,7 +59,14 @@ test('watch daemon enqueues one increment per event and wait returns it once', a
     events.close(); laya.close(); snow.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const waitFor = async (fn) => { for (let n = 0; n < 200; n++) { if (await fn()) return; await new Promise((r) => setTimeout(r, 50)); } throw new Error(`timeout ${errors}`); };
+  const waitFor = async (fn) => {
+    for (let n = 0; n < 200; n++) {
+      if (await fn()) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const health = path.join(dir, 'health.json');
+    throw new Error(`timeout ${errors} ${fs.existsSync(health) ? fs.readFileSync(health, 'utf8') : ''}`);
+  };
   await waitFor(() => events.clients.size);
 
   const ws = [...events.clients][0];
@@ -287,6 +294,126 @@ test('online Laya governs wakes despite legacy limits; unavailable Laya falls ba
   push(ban(2, { duration: 120 }));
   await until(() => state().lastSkip?.reason === 'group_ban' && state().lastSkip?.blocked === 'offline_no_proactive');
   assert.equal(queue().length, 8);
+});
+
+test('intervention can address third-party replies despite receipts, with fatigue and per-group cooldown', { timeout: 10_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wake-intervene-'));
+  const botId = 10001;
+  const peerId = 10002;
+  const responderId = 10003;
+  const receiptId = 10004;
+  const groupId = 20001;
+  let fatigue = 'tired';
+  let intervene = true;
+  const calls = [];
+  fs.writeFileSync(path.join(dir, 'policy.json'), JSON.stringify({
+    botStyle: { enabled: true, mode: 'proactive_only', blockUsers: [String(responderId)] },
+  }));
+  const snow = http.createServer((req, res) => res.end(JSON.stringify({ status: 'ok', retcode: 0,
+    data: req.url === '/get_login_info' ? { user_id: botId, nickname: 'ExampleBot' } : {} })));
+  const events = new WebSocketServer({ server: snow });
+  const laya = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    calls.push({ endpoint: req.url, ...JSON.parse(body) });
+    if (req.url === '/fatigue' && fatigue == null) {
+      res.writeHead(503);
+      return res.end();
+    }
+    const result = req.url === '/fatigue' ? { fatigue }
+      : req.url === '/intervene' ? { intervene, score: intervene ? 0.9 : 0.01, turn: intervene ? 2 : null }
+      : req.url === '/address' ? { addressed: 'other' }
+      : { topic: 'ordinary', sensitivity: 0, candidate: false };
+    res.end(JSON.stringify(result));
+  });
+  const socket = path.join(dir, 'laya.sock');
+  await new Promise((resolve) => laya.listen(socket, resolve));
+  await new Promise((resolve) => snow.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${snow.address().port}/`;
+  const daemon = spawn(process.execPath, ['scripts/wake.js', 'serve'], { cwd: root, env: { ...process.env,
+    WAKE_DATA_DIR: dir, WAKE_RELAY_SOCKET: '', LAYA_TCP: '', LAYA_SOCKET: socket,
+    SNOWLUMA_HTTP_URL: base, SNOWLUMA_WS_URL: base.replace('http:', 'ws:'),
+    WAKE_GATHER_MS: '40', WAKE_REVIEW_DELAY_MS: '80', WAKE_DISABLE_FRIEND_POLL: '1', LAYA_VIBE_GATE: '0',
+  } });
+  daemon.stdout.resume();
+  let errors = '';
+  daemon.stderr.on('data', (chunk) => { errors += chunk; });
+  t.after(async () => {
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      const closed = new Promise((resolve) => daemon.once('close', resolve));
+      daemon.kill();
+      await closed;
+    }
+    for (const ws of events.clients) ws.terminate();
+    events.close();
+    laya.close();
+    snow.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const until = async (fn) => {
+    for (let i = 0; i < 100; i++) {
+      if (fn()) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.fail(`expected daemon state: ${errors}`);
+  };
+  const state = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+  const queue = () => fs.existsSync(path.join(dir, 'queue.jsonl'))
+    ? fs.readFileSync(path.join(dir, 'queue.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+  await until(() => events.clients.size);
+  const ws = [...events.clients][0];
+  const chat = (group_id, message_id, user_id, text, reply) => ws.send(JSON.stringify({
+    self_id: botId, post_type: 'message', message_type: 'group', group_id, message_id, user_id,
+    sender: { nickname: `访客${user_id}` }, message: [
+      ...(reply ? [{ type: 'reply', data: { id: String(reply) } }] : []), { type: 'text', data: { text } },
+    ],
+  }));
+  const receipt = '⏳ 系统服务重启中，消息已排队，恢复后自动处理。';
+  const episode = (group, id) => {
+    chat(group, id, peerId, '我今天真的很难过');
+    chat(group, id + 1, responderId, '别在这里卖惨', id);
+    chat(group, id + 2, receiptId, receipt);
+  };
+
+  episode(groupId, 900001);
+  for (let id = 900101; id <= 900130; id++) chat(groupId, id, receiptId, receipt);
+  await until(() => state().lastSkip?.reason === 'intervene' && state().lastSkip?.blocked === 'fatigue');
+  assert.equal(queue().length, 0);
+  const input = calls.find((call) => call.endpoint === '/intervene').text;
+  assert.match(input, /群友2（回复群友1）：别在这里卖惨/u);
+  assert.doesNotMatch(input, /重启|访客|1000[1-4]/u);
+  assert.equal(state().groups[groupId].context.length, 2);
+
+  fatigue = 'winding_down';
+  chat(groupId, 900004, peerId, '我是真的很难过，刚才 ExampleBot 也知道', 900002);
+  await until(() => queue().length === 1);
+  const [wake] = queue();
+  assert.equal(wake.reason, 'intervene');
+  assert.equal(wake.new.at(-1).replyTo, '900002');
+  assert.equal(wake.intervention.intervene, true);
+  assert.equal(wake.trigger_at, wake.new.find((message) => message.id === '900002').at);
+  assert.equal(wake.laya, undefined);
+  assert.ok([...wake.context, ...wake.new].every((message) => message.text !== receipt));
+
+  const interventionCalls = () => calls.filter((call) => call.endpoint === '/intervene').length;
+  const afterWake = interventionCalls();
+  chat(groupId, 900005, responderId, '你这也太矫情了', 900004);
+  await until(() => calls.some((call) => call.endpoint === '/judge' && call.text.includes('矫情')));
+
+  fatigue = null;
+  episode(20002, 900011);
+  await until(() => state().lastSkip?.group_id === '20002' && state().lastSkip?.blocked === 'offline_no_proactive');
+  assert.equal(interventionCalls(), afterWake + 1, 'cooldown suppresses only the same group');
+
+  intervene = false;
+  fatigue = 'fresh';
+  episode(20003, 900021);
+  await until(() => interventionCalls() === afterWake + 2);
+  chat(20004, 900031, peerId, '有谁知道图书馆几点关门吗');
+  chat(20004, 900032, responderId, '晚上八点', 900031);
+  await until(() => calls.some((call) => call.endpoint === '/judge' && call.text.includes('图书馆')));
+  assert.equal(interventionCalls(), afterWake + 2);
+  assert.equal(queue().length, 1);
 });
 
 test('name candidates are resolved by Laya before waking', async (t) => {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WAKE_DEFAULTS, normalizeMessage, classifyTrigger, offlineWakeBlock,
-  isQuestion, mergeIncrement } from '../src/wake-policy.js';
+  isQuestion, mergeIncrement, isServiceReceipt, formatInterventionInput, interventionCoolingDown } from '../src/wake-policy.js';
 
 let seq = 0;
 const event = (over = {}) => ({
@@ -26,6 +26,30 @@ test('normalizeMessage keeps routing fields and marks self messages', () => {
   assert.equal(inbound.addressed, true);
   assert.deepEqual(inbound.kinds, ['image']);
   assert.equal(inbound.name, '张三');
+});
+
+test('only standalone service receipts are filtered from group review', () => {
+  for (const text of ['⏳ 系统服务重启中，消息已排队，恢复后自动处理。', '消息已进入队列。']) {
+    assert.equal(isServiceReceipt({ text }), true);
+    assert.equal(isServiceReceipt({ text, addressed: true }), false);
+    assert.equal(isServiceReceipt({ text, replyTo: '900001' }), false);
+    assert.equal(isServiceReceipt({ text, kinds: ['image'] }), false);
+    assert.equal(isServiceReceipt({ text: `页面提示“${text}”是什么意思？` }), false);
+  }
+});
+
+test('intervention input preserves reply direction without identities and excludes stale turns', () => {
+  const now = 1_000_000;
+  const distress = { id: '900001', user_id: '10001', name: '访客甲', text: '我心里很难过', at: now - 1500 };
+  const reply = { id: '900002', user_id: '10002', name: '访客乙', replyTo: '900001', text: '别在这里\n卖惨', at: now };
+  assert.equal(formatInterventionInput([distress, reply], now).text, '群友1：我心里很难过\n群友2（回复群友1）：别在这里 卖惨');
+  assert.match(formatInterventionInput([distress, { ...reply, replyTo: '900003' }], now).text, /群友2（回复未知）/u);
+  assert.equal(formatInterventionInput([distress], now), null);
+  assert.equal(formatInterventionInput([{ ...distress, at: now - 240_001 }, reply], now), null);
+  assert.equal(formatInterventionInput([distress, reply, { ...reply, self: true }], now), null);
+  assert.equal(interventionCoolingDown({}, now), false);
+  assert.equal(interventionCoolingDown({ lastInterventionAt: now - 599_999 }, now), true);
+  assert.equal(interventionCoolingDown({ lastInterventionAt: now - 600_000 }, now), false);
 });
 
 test('reply segment is exposed and text is not a mention on its own', () => {

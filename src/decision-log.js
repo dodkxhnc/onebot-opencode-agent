@@ -219,7 +219,8 @@ export function buildDecisionRecord({
     trainable = true;
   }
 
-  if (reason === 'group_ban') trainable = false;
+  const specialGroupWake = reason === 'group_ban' || reason === 'intervene';
+  if (specialGroupWake) trainable = false;
   if (trainable && chatType !== 'friend_request') {
     if (reason === 'laya_candidate' || reason === 'low_prob' || reason === 'answer_question') {
       teacher = { speech: outcome === 'replied' ? 'reply' : 'silent' };
@@ -251,7 +252,7 @@ export function buildDecisionRecord({
     elapsed_ms: elapsedMs != null ? Math.round(elapsedMs) : null,
     new_count: Array.isArray(entry?.new) ? entry.new.length : 0,
     context_count: Array.isArray(entry?.context) ? entry.context.length : 0,
-    laya: reason === 'group_ban' ? null : normalizeLayaSnapshot(entry),
+    laya: specialGroupWake ? null : normalizeLayaSnapshot(entry),
     outcome,
     sent_count: sent,
     messages_sent: messagesSent,

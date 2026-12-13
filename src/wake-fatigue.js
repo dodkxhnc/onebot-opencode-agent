@@ -5,7 +5,7 @@ const HOUR = 60 * MINUTE;
 const TRIGGERS = {
   mention: '群友直接艾特我', reply_to_me: '群友直接回复我的消息', name: '群友直接叫我名字',
   private_message: '对方发来私聊', answer_question: '群友在回答我之前问的问题',
-  laya_candidate: '考虑主动插话', group_ban: '看到群友被禁言，考虑顺嘴感慨',
+  laya_candidate: '考虑主动插话', group_ban: '看到群友被禁言，考虑顺嘴感慨', intervene: '考虑打断针对低落群友的嘲讽',
 };
 
 // Context is short and can be crowded out by other speakers; count actual sends separately.
@@ -92,6 +92,7 @@ export function formatFatigueInput({ load, reason, context, triggerNotice, now =
 
 export function fatigueBlock({ fatigue, reason, isOwner, isBot, ongoingExchange }) {
   if (fatigue === 'fresh') return null;
+  if (reason === 'intervene') return fatigue === 'tired' ? 'fatigue' : null;
   if (reason === 'laya_candidate' || reason === 'group_ban') return 'fatigue';
   if (fatigue === 'winding_down' || isOwner) return null;
   return isBot || ongoingExchange || reason === 'name' || reason === 'answer_question' ? 'fatigue' : null;

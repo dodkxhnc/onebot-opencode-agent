@@ -53,14 +53,15 @@ export function coalescePendingWakes(entries, afterN = 0, { maxMerge = 5 } = {})
   if (startIdx < 0) return null;
   const first = entries[startIdx];
   const key = wakeChatKey(first);
-  if (!key || first.chat_type === 'friend_request' || first.reason === GROUP_BAN_REASON) {
+  if (!key || first.chat_type === 'friend_request' || first.reason === GROUP_BAN_REASON || first.reason === 'intervene') {
     return { entry: first, lastN: first.n, mergedNs: [first.n] };
   }
 
   const batch = [first];
   for (let i = startIdx + 1; i < entries.length && batch.length < maxMerge; i++) {
     const candidate = entries[i];
-    if (!candidate || wakeChatKey(candidate) !== key || candidate.chat_type === 'friend_request' || candidate.reason === GROUP_BAN_REASON) break;
+    if (!candidate || wakeChatKey(candidate) !== key || candidate.chat_type === 'friend_request'
+      || candidate.reason === GROUP_BAN_REASON || candidate.reason === 'intervene') break;
     batch.push(candidate);
   }
   if (batch.length === 1) {
@@ -270,6 +271,9 @@ export function formatWakePrompt(entry, {
   lines.push(`[QQ群唤醒 #${entry.n} | 群:${entry.group_id} | 原因:${entry.reason} | ${fmtTime(entry.at)}]`);
   if (sensBanner) lines.push(sensBanner);
   const isNoticeWake = entry.reason === GROUP_BAN_REASON;
+  if (entry.reason === 'intervene') {
+    lines.push('触发原因：疑似有人对明显低落的群友说了刻薄话。确认仍在发生时，可横插一句简短、有分寸的话叫停或岔开；最多发一条，不引用、不@、不说教、不反讽、不强化 AI 依恋。只是熟人玩笑、已有人叫停、已平息或拿不准时，直接 skip。');
+  }
   const incoming = Array.isArray(entry.new) ? entry.new : [];
   const triggerNotice = isNoticeWake && incoming.find((m) => m.id === entry.trigger_notice_id && m.notice_type);
   if (isNoticeWake) {

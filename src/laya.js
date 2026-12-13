@@ -59,6 +59,7 @@ export class LayaClient {
   }
   status() { return { configured: Boolean(this.socketPath || (this.host && this.port)), ...this.metrics }; }
   judge(text, { trigger } = {}) { return this.request(text, 'topic', trigger); }
+  judgeIntervention(text) { return this.request(text, 'intervene'); }
   judgeFatigue(text) { return this.request(text, 'fatigue'); }
   judgeAddress(input) { return this.request(JSON.stringify(input), 'address'); }
   judgeFriendRelation(input) { return this.request(typeof input === 'string' ? input : JSON.stringify(input), 'friend'); }
@@ -120,7 +121,7 @@ export class LayaClient {
       const started = Date.now();
       this.metrics.calls++;
       try {
-        const endpoint = { address: '/address', friend: '/friend', bot_style: '/bot-style', fatigue: '/fatigue' }[task] || '/judge';
+        const endpoint = { address: '/address', friend: '/friend', bot_style: '/bot-style', fatigue: '/fatigue', intervene: '/intervene' }[task] || '/judge';
         const value = await new Promise((resolve, reject) => {
         const body = JSON.stringify({ text: String(text).slice(-4000), trigger });
         const target = this.socketPath ? { socketPath: this.socketPath } : { host: this.host, port: this.port };
@@ -145,6 +146,11 @@ export class LayaClient {
           if (!['related', 'uncertain', 'none'].includes(value.relation)) throw new Error('Invalid decision');
         } else if (task === 'bot_style') {
           if (!['obvious_bot', 'uncertain', 'human'].includes(value.style)) throw new Error('Invalid decision');
+        } else if (task === 'intervene') {
+          if (typeof value.intervene !== 'boolean' || !Number.isFinite(value.score) || value.score < 0 || value.score > 1
+            || (value.intervene && (!Number.isInteger(value.turn) || value.turn < 1))) {
+            throw new Error('Invalid intervention decision');
+          }
         } else if (task === 'fatigue') {
           if (!['fresh', 'winding_down', 'tired'].includes(value.fatigue)) throw new Error('Invalid fatigue decision');
         } else if (!['ordinary', 'history', 'contentious', 'urgent'].includes(value.topic) || typeof value.candidate !== 'boolean' || !Number.isFinite(value.sensitivity)) {
@@ -154,6 +160,7 @@ export class LayaClient {
         this.metrics.lastLatencyMs = Date.now() - started;
         if (task === 'address') return { addressed: value.addressed };
         if (task === 'friend') return { relation: value.relation };
+        if (task === 'intervene') return { intervene: value.intervene, score: value.score, turn: value.turn ?? null };
         if (task === 'fatigue') {
           const probabilities = Object.fromEntries(['fresh', 'winding_down', 'tired'].flatMap((key) => {
             const probability = value.probabilities?.[key];

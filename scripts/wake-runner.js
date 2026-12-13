@@ -16,6 +16,7 @@ import {
   ensureHealthySession,
 } from '../src/wake-runner.js';
 import { GROUP_BAN_REASON, persistedGroupMuteBlock } from '../src/group-notices.js';
+import { INTERVENTION_MAX_AGE_MS } from '../src/wake-policy.js';
 import {
   computePromptVersion,
   fileByteSize,
@@ -80,6 +81,27 @@ function skipBlockedGroupWake(entry) {
   if (!blocked) return false;
   writeJsonAtomic(deliveredFile, { n: entry.n, id: entry.id, at: entry.at, skipped: blocked });
   console.log(JSON.stringify({ event: 'wake-skipped-blocked', n: entry.n, group_id: entry.group_id, reason: entry.reason, blocked }));
+  return true;
+}
+
+function skipStaleWake(entry, outcomeFile) {
+  const isIntervention = entry.reason === 'intervene';
+  let maxAge = MAX_WAKE_AGE_MS;
+  if (entry.chat_type === 'friend_request') maxAge = Math.max(maxAge, 24 * 3600_000);
+  else if (isIntervention) maxAge = Math.min(maxAge, INTERVENTION_MAX_AGE_MS);
+  const ageMs = Date.now() - Number((isIntervention ? entry.trigger_at ?? entry.at : entry.at) || 0);
+  if (!(ageMs > maxAge)) return false;
+  writeJsonAtomic(deliveredFile, { n: entry.n, id: entry.id, at: entry.at, skipped: 'stale' });
+  console.log(JSON.stringify({ event: 'wake-skipped-stale', n: entry.n, chat_type: entry.chat_type || 'group', group_id: entry.group_id, user_id: entry.user_id, ageMs }));
+  try {
+    const promptVer = computePromptVersion(AGENT_NAME, { opencodeHome: OPENCODE_HOME, workDir: WORK_DIR });
+    appendDecisionLog(outcomeFile, buildDecisionRecord({
+      entry,
+      agent: AGENT_NAME,
+      promptSha: promptVer.prompt_sha,
+      staleReason: `age_ms(${ageMs}>${maxAge})`,
+    }));
+  } catch { /* non-fatal */ }
   return true;
 }
 
@@ -297,23 +319,7 @@ while (!stopping) {
     }
     const outcomeFile = next.reason === GROUP_BAN_REASON ? noticeDecisionsFile : decisionsFile;
 
-    // Skip ancient chat wakes (e.g. after downtime), but give friend requests up to 24h
-    const maxAge = next.chat_type === 'friend_request' ? Math.max(MAX_WAKE_AGE_MS, 24 * 3600_000) : MAX_WAKE_AGE_MS;
-    if (Date.now() - Number(next.at || 0) > maxAge) {
-      const ageMs = Date.now() - Number(next.at || 0);
-      writeJsonAtomic(deliveredFile, { n: next.n, id: next.id, at: next.at, skipped: 'stale' });
-      console.log(JSON.stringify({ event: 'wake-skipped-stale', n: next.n, chat_type: next.chat_type || 'group', group_id: next.group_id, user_id: next.user_id, ageMs }));
-      try {
-        const promptVer = computePromptVersion(AGENT_NAME, { opencodeHome: OPENCODE_HOME, workDir: WORK_DIR });
-        appendDecisionLog(outcomeFile, buildDecisionRecord({
-          entry: next,
-          agent: AGENT_NAME,
-          promptSha: promptVer.prompt_sha,
-          staleReason: `age_ms(${ageMs}>${maxAge})`,
-        }));
-      } catch { /* non-fatal */ }
-      continue;
-    }
+    if (skipStaleWake(next, outcomeFile)) continue;
 
     const ensured = await ensureHealthySession(opencodeApi, state, sessionOpts);
     if (ensured.rotated) {
@@ -369,6 +375,7 @@ while (!stopping) {
       : null;
 
     if (skipBlockedGroupWake(next)) continue;
+    if (next.reason === 'intervene' && skipStaleWake(next, outcomeFile)) continue;
     await opencodeApi('post', `/api/session/${encodeURIComponent(ensured.sessionId)}/prompt`, {
       text: promptText,
       delivery: 'queue',

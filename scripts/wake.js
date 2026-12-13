@@ -5,7 +5,11 @@ import { SnowLumaClient } from '../src/snowluma.js';
 import { resolveOneBotConfig } from '../src/config.js';
 import { sendGroupText } from '../src/outbox.js';
 import { LayaClient, nicknameAliases, hasNameCandidate } from '../src/laya.js';
-import { WAKE_DEFAULTS, normalizeMessage, classifyTrigger, offlineWakeBlock, mergeIncrement, describeMessage, DIRECT_REASONS, groupBanEnabled, groupBanOpportunity } from '../src/wake-policy.js';
+import {
+  WAKE_DEFAULTS, normalizeMessage, classifyTrigger, offlineWakeBlock, mergeIncrement, describeMessage,
+  DIRECT_REASONS, groupBanEnabled, groupBanOpportunity, isServiceReceipt, interventionCoolingDown, formatInterventionInput,
+  INTERVENTION_MAX_AGE_MS,
+} from '../src/wake-policy.js';
 import { fatigueBlock, fatigueLoad, formatFatigueInput, recordOwnSpeech } from '../src/wake-fatigue.js';
 import {
   GROUP_BAN_REASON, GROUP_BAN_MAX_AGE_MS, WHOLE_MUTE_CHECK_MS, normalizeGroupNotice,
@@ -155,14 +159,21 @@ if (command === 'wait' || command === 'peek') {
       if (++deadChecks >= 4) { console.log(JSON.stringify({ event: 'daemon_not_running' })); process.exit(1); }
     } else deadChecks = 0;
     const delivered = readJson(deliveredFile, { n: 0 });
-    const entry = queueEntries().find((value) => value.n > (delivered.n || 0));
+    const pending = queueEntries().filter((value) => value.n > (delivered.n || 0));
+    const expired = (value) => value.reason === 'intervene'
+      && Date.now() - Number(value.trigger_at ?? value.at ?? 0) > INTERVENTION_MAX_AGE_MS;
+    const entry = pending.find((value) => !expired(value));
     if (entry) {
-      if (command === 'peek') console.log(JSON.stringify(queueEntries().filter((value) => value.n > (delivered.n || 0)), null, 1));
+      if (command === 'peek') console.log(JSON.stringify(pending.filter((value) => !expired(value)), null, 1));
       else {
         writeAtomic(deliveredFile, { n: entry.n, id: entry.id, at: entry.at });
         console.log(JSON.stringify(entry));
       }
       process.exit(0);
+    }
+    if (command === 'wait' && pending.length) {
+      const last = pending.at(-1);
+      writeAtomic(deliveredFile, { n: last.n, id: last.id, at: last.at, skipped: 'stale' });
     }
     if (command === 'peek') { console.log('[]'); process.exit(0); }
     if (Date.now() - started >= timeoutMs) {
@@ -769,6 +780,10 @@ function sensitivityMeta(decision) {
   return decision?.sensitivity > 0 ? { level: decision.sensitivity, topic: decision.topic } : null;
 }
 
+function latestChatMessage(chat) {
+  return chat.context.findLast((m) => !m.self && !m.notice_type && !isServiceReceipt(m));
+}
+
 async function assessFatigue(chat, target, reason, message, { triggerNotice, isOwner, styleCfg } = {}) {
   const now = Date.now();
   const load = fatigueLoad({ chat, groups, privates, now });
@@ -784,23 +799,30 @@ async function assessFatigue(chat, target, reason, message, { triggerNotice, isO
   return { verdict, blocked };
 }
 
-async function queueWake(groupId, reason, layaMeta, noticeId, triggerMessage) {
+async function queueWake(groupId, { reason, layaMeta, noticeId, message: triggerMessage, intervention, interventionAt }) {
   const group = groupFor(groupId);
   const policy = policyFor(groupId);
   if (!policy || groupMuteBlock(group)) return false;
   const now = Date.now();
   const target = { group_id: groupId };
   const ambient = !noticeId && !DIRECT_REASONS.has(reason);
-  const increment = mergeIncrement(group, group.cursor).filter((m) => !ambient || m.seq <= triggerMessage?.seq);
+  const increment = mergeIncrement(group, group.cursor).filter((m) => !isServiceReceipt(m) && (!ambient || m.seq <= triggerMessage?.seq));
   if (!increment.length) return false;
   const triggerNotice = noticeId && increment.slice(-20).find((m) => m.id === noticeId);
   if (noticeId && (!triggerNotice || now - triggerNotice.notice_at > GROUP_BAN_MAX_AGE_MS || !groupBanEnabled(policy))) return false;
   if (triggerMessage && triggerMessage.seq <= group.cursor) return false;
-  const outdated = () => ambient && Date.now() - triggerMessage.at > Math.max(60_000, gatherMs + reviewDelayMs);
+  const outdated = () => {
+    if (!ambient) return false;
+    const now = Date.now();
+    if (!intervention) return now - triggerMessage.at > Math.max(60_000, gatherMs + reviewDelayMs);
+    return now - interventionAt > INTERVENTION_MAX_AGE_MS || interventionCoolingDown(group, now)
+      || latestChatMessage(group)?.seq !== triggerMessage.seq
+      || group.context.some((m) => m.self && m.seq > triggerMessage.seq);
+  };
   if (outdated()) return false;
   let decision = layaMeta?.task === 'judge' ? layaMeta.output : null;
-  if (layaMeta?.task !== 'judge') {
-    const recent = group.context.filter((m) => !m.notice_type || m.id === noticeId).slice(-8);
+  if (!intervention && layaMeta?.task !== 'judge') {
+    const recent = group.context.filter((m) => (!m.notice_type || m.id === noticeId) && !isServiceReceipt(m)).slice(-8);
     if (triggerNotice && !recent.includes(triggerNotice)) recent.push(triggerNotice);
     const input = recent.map(describeMessage).join('\n').slice(-4000);
     decision = await laya.judge(input, { trigger: noticeId ? GROUP_BAN_REASON : undefined });
@@ -808,9 +830,10 @@ async function queueWake(groupId, reason, layaMeta, noticeId, triggerMessage) {
   const sensitivity = sensitivityMeta(decision);
   if (triggerNotice && decision && (!decision.candidate || sensitivity)) return skipWake(target, reason, 'laya_silent');
   const isOwner = (inputPolicy.private.ownerIds || []).map(String).includes(triggerMessage?.user_id);
-  const fatigue = decision ? await assessFatigue(group, target, reason, triggerMessage, { triggerNotice, isOwner, styleCfg: policy.botStyle }) : null;
+  const fatigue = (decision || intervention)
+    ? await assessFatigue(group, target, reason, triggerMessage, { triggerNotice, isOwner, styleCfg: policy.botStyle }) : null;
   if (fatigue?.blocked) return skipWake(target, reason, fatigue.blocked);
-  const offline = !decision || !fatigue?.verdict;
+  const offline = (!decision && !intervention) || !fatigue?.verdict;
   const isolatedQuota = (effective) => Number(effective.globalHourLimit) > Number(inputPolicy.globalHourLimit);
   const offlineBlock = (effective) => {
     if (!offline) return null;
@@ -821,7 +844,8 @@ async function queueWake(groupId, reason, layaMeta, noticeId, triggerMessage) {
   const blocked = offlineBlock(policy);
   if (blocked) return skipWake(target, reason, blocked);
   const firstSeq = increment[0].seq;
-  const context = (group.context || []).filter((m) => m.seq < firstSeq).slice(-8).map((m) => ({ ...m, text: m.text.slice(0, 300) }));
+  const context = group.context.filter((m) => m.seq < firstSeq && !isServiceReceipt(m))
+    .slice(-8).map((m) => ({ ...m, text: m.text.slice(0, 300) }));
   const entry = {
     id: `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     at: now, chat_type: 'group', group_id: groupId, reason,
@@ -832,9 +856,10 @@ async function queueWake(groupId, reason, layaMeta, noticeId, triggerMessage) {
     context,
     ...(triggerNotice ? { trigger_notice_id: noticeId, notice_at: triggerNotice.notice_at } : {}),
     ...(layaMeta ? { laya: layaMeta } : {}),
+    ...(intervention ? { intervention, trigger_at: interventionAt } : {}),
     ...(sensitivity ? { sensitivity } : {}),
   };
-  if (!triggerNotice) await attachWakeImages(entry, { direct: DIRECT_REASONS.has(reason), ambientImages: Boolean(policy.ambientImages) });
+  if (!triggerNotice && !intervention) await attachWakeImages(entry, { direct: DIRECT_REASONS.has(reason), ambientImages: Boolean(policy.ambientImages) });
   const currentPolicy = policyFor(groupId);
   const readyAt = Date.now();
   if (!currentPolicy || groupMuteBlock(group, readyAt) || group.cursor >= increment.at(-1).seq || outdated()) return false;
@@ -848,6 +873,7 @@ async function queueWake(groupId, reason, layaMeta, noticeId, triggerMessage) {
   group.cursor = increment.at(-1).seq;
   group.lastReason = reason;
   group.lastTriggerAt = readyAt;
+  if (intervention) group.lastInterventionAt = readyAt;
   group.triggers = [...(group.triggers || []).filter((at) => readyAt - at < 3_600_000), readyAt];
   if (!isolatedQuota(currentPolicy)) state.triggers = [...state.triggers, readyAt].slice(-200);
   save();
@@ -932,18 +958,18 @@ function scheduleGather(slot, delay, run) {
   }, delay);
 }
 
-function gather(groupId, reason, layaMeta = null, noticeId = null, message = null) {
+function gather(groupId, wake) {
   if (groupMuteBlock(groupFor(groupId)) || !policyFor(groupId)) return;
-  const priority = { mention: 4, reply_to_me: 4, name: 4, answer_question: 3, laya_candidate: 2, group_ban: 0 };
+  const priority = { mention: 4, reply_to_me: 4, name: 4, answer_question: 3, intervene: 3, laya_candidate: 2, group_ban: 0 };
   const slot = runtimeFor(groupId);
-  if (noticeId && slot.pendingReason) return;
-  if (!slot.pendingReason || (priority[reason] ?? 0) >= (priority[slot.pendingReason] ?? 0)) {
-    Object.assign(slot, { pendingReason: reason, pendingLaya: layaMeta, pendingNoticeId: noticeId, pendingMessage: message });
+  if (wake.noticeId && slot.pendingWake) return;
+  if (!slot.pendingWake || (priority[wake.reason] ?? 0) >= (priority[slot.pendingWake.reason] ?? 0)) {
+    slot.pendingWake = wake;
   }
   scheduleGather(slot, gatherMs, () => {
-    const { pendingReason, pendingLaya, pendingNoticeId, pendingMessage } = slot;
-    slot.pendingReason = slot.pendingLaya = slot.pendingNoticeId = slot.pendingMessage = null;
-    if (pendingReason) return queueWake(groupId, pendingReason, pendingLaya, pendingNoticeId, pendingMessage);
+    const pending = slot.pendingWake;
+    slot.pendingWake = null;
+    if (pending) return queueWake(groupId, pending);
   });
 }
 
@@ -969,7 +995,7 @@ async function review(groupId) {
   const group = groupFor(groupId);
   const policy = policyFor(groupId);
   if (!policy || groupMuteBlock(group)) return;
-  const recent = (group.context || []).filter((m) => !m.self && !m.notice_type).slice(-12);
+  const recent = group.context.filter((m) => !m.self && !m.notice_type && !isServiceReceipt(m)).slice(-12);
   if (!recent.length) return;
   const latest = recent.at(-1);
   if (latest.seq <= group.cursor) return;
@@ -982,8 +1008,24 @@ async function review(groupId) {
   const trigger = classifyTrigger({ latest, group, policy, now: Date.now(), selfIds, laya: decision, random: Math.random,
     risk: riskFor(latest.user_id, policy) });
   save();
+  // Check targeted mockery even when a third-party reply or Bot style blocks ordinary chatter.
+  if ((!trigger || trigger.reason === 'laya_candidate') && !interventionCoolingDown(group)
+    && latestChatMessage(group)?.seq === latest.seq) {
+    const recentTurns = group.context.filter((m) => !m.notice_type && !isServiceReceipt(m)).slice(-12);
+    const input = formatInterventionInput(recentTurns);
+    if (input) {
+      const intervention = await laya.judgeIntervention(input.text);
+      if (groupMuteBlock(group) || latest.seq <= group.cursor) return;
+      const remark = intervention?.intervene && input.turns[intervention.turn - 1];
+      if (remark && Date.now() - remark.at <= INTERVENTION_MAX_AGE_MS
+        && latestChatMessage(group)?.seq === latest.seq && riskAllows(groupId, latest)) {
+        gather(groupId, { reason: 'intervene', message: latest, intervention, interventionAt: remark.at });
+        return;
+      }
+    }
+  }
   if (trigger && botStyleAllows(groupId, latest, trigger.reason)) {
-    gather(groupId, trigger.reason, { task: 'judge', input: layaInput, output: decision }, null, latest);
+    gather(groupId, { reason: trigger.reason, message: latest, layaMeta: { task: 'judge', input: layaInput, output: decision } });
   }
 }
 
@@ -1123,6 +1165,7 @@ function handleEvent(event) {
   lastEventAt = Date.now();
   rememberImages(id, event);
   const message = normalizeMessage(event, { seq: ++state.seq, botId: snow.botId, now: lastEventAt });
+  const serviceReceipt = isServiceReceipt(message);
   const groupId = String(event.group_id);
   const current = groupFor(groupId);
   if (message.user_id) groupMembers.remember(groupId, message.user_id, event.sender);
@@ -1130,14 +1173,14 @@ function handleEvent(event) {
     current.botRole = event.sender.role;
     current.botRoleRevision = (current.botRoleRevision || 0) + 1;
   }
-  if (!(current.context || []).some((m) => m.id === id)) pushContext(groupId, message);
+  if (!serviceReceipt && !current.context.some((m) => m.id === id)) pushContext(groupId, message);
   else current.lastEventAt = message.at;
   if (!duplicate) {
     try { appendHistoryMessage(dataDir, { chatType: 'group', chatId: groupId, message }); } catch { /* non-fatal */ }
   }
   // Duplicates and pre-start history only enrich context; they never trigger a wake.
   if (duplicate || message.at < state.startedAt) { save(); return; }
-  if (message.self || groupMuteBlock(current) || !policyFor(groupId)) { save(); return; }
+  if (message.self || serviceReceipt || groupMuteBlock(current) || !policyFor(groupId)) { save(); return; }
 
   // Zero-LLM local group command ("人机味" / "测人机" / "测ai味" / "ai味"):
   // handled directly via local Laya probe without requiring @ and without ever waking OpenCode.
@@ -1156,7 +1199,7 @@ function handleEvent(event) {
   const stylePending = observeBotStyle(message, { groupId, cfg: styleCfg });
   const proceedDirect = (reason, layaMeta = null) => {
     if (riskAllows(groupId, message) && botStyleAllows(groupId, message, reason)) {
-      gather(groupId, reason, layaMeta, null, message);
+      gather(groupId, { reason, message, layaMeta });
     }
   };
   if (message.addressed) {
@@ -1176,13 +1219,15 @@ function handleEvent(event) {
     return;
   }
   if (hasNameCandidate(message.text, nicknameAliases(snow.botNickname))) {
-    const addressPayload = { bot: { id: snow.botId, nickname: snow.botNickname }, messages: group.context.filter((m) => !m.notice_type).slice(-8) };
+    const addressPayload = { bot: { id: snow.botId, nickname: snow.botNickname }, messages: group.context.filter((m) => !m.notice_type && !isServiceReceipt(m)).slice(-8) };
     const addressInput = JSON.stringify(addressPayload).slice(-4000);
     laya.judgeAddress(addressPayload)
       .then(async (decision) => {
         if (stylePending && styleCfg?.mode !== 'observe') await stylePending;
-        if (decision?.addressed === 'bot' && group.context.findLast((m) => !m.notice_type)?.id === message.id) {
+        if (decision?.addressed === 'bot' && group.context.findLast((m) => !m.notice_type && !isServiceReceipt(m))?.id === message.id) {
           proceedDirect('name', { task: 'address', input: addressInput, output: decision });
+        } else if (message.replyTo && latestChatMessage(group)?.id === message.id) {
+          scheduleReview(groupId);
         }
       });
     return;
@@ -1376,7 +1421,7 @@ function cancelGroupWake(groupId) {
   clearTimeout(slot.gatherTimer);
   slot.reviewTimer = slot.gatherTimer = slot.flush = null;
   slot.reviewAgain = false;
-  slot.pendingReason = slot.pendingLaya = slot.pendingNoticeId = slot.pendingMessage = null;
+  slot.pendingWake = null;
 }
 
 async function confirmWholeMute(group, notice) {
@@ -1437,7 +1482,7 @@ function handleGroupNotice(event) {
     try { appendHistoryMessage(dataDir, { chatType: 'group', chatId: groupId, message }); } catch { /* non-fatal */ }
     save();
     if (isWhole) console.log(JSON.stringify({ event: 'group-whole-mute', group_id: groupId, wholeMute: notice.subtype === 'ban' }));
-    if (shouldWake) gather(groupId, GROUP_BAN_REASON, null, notice.id);
+    if (shouldWake) gather(groupId, { reason: GROUP_BAN_REASON, noticeId: notice.id });
   };
   if (!whole && !lookups.length) finish(false);
   else Promise.all([whole, ...lookups]).then(([isWhole]) => finish(isWhole)).catch((error) => { lastError = error.message; });
