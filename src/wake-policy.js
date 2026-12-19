@@ -119,7 +119,7 @@ function previousQuestion(latest, group, now, policy) {
 // `risk` is the caller's strike record for the person who sent `latest`: each full
 // block of three chances multiplies the drop, never the reward.
 export function classifyTrigger({ latest, group, policy = WAKE_DEFAULTS, now = Date.now(),
-  selfIds = new Set(), laya = null, nameHit = false, random = Math.random, risk = null }) {
+  selfIds = new Set(), laya = null, nameHit = false, random = Math.random, risk = null, onProbeVeto }) {
   if (!latest || latest.self || latest.notice_type || isServiceReceipt(latest)) return null;
   const riskPolicy = policy.risk || RISK_DEFAULTS;
   const chance = riskProbability(1, risk, riskPolicy);
@@ -129,8 +129,11 @@ export function classifyTrigger({ latest, group, policy = WAKE_DEFAULTS, now = D
   if (nameHit) return hit('name', 'high');
   // Third-party replies are not ordinary openings; intervention is evaluated separately.
   if (latest.replyTo && !selfIds.has(String(latest.replyTo))) return null;
+  const probeVeto = laya?.reason === 'probe_filtered';
+  const baseCandidate = laya?.candidate || probeVeto;
   const question = previousQuestion(latest, group, now, policy);
-  if (question && laya?.candidate && latest.text.length <= policy.questionMaxChars) {
+  // A probe veto implies that the base model approved the turn; it only affects ambient wakes.
+  if (question && baseCandidate && latest.text.length <= policy.questionMaxChars) {
     return hit('answer_question', 'medium');
   }
   if (isAcknowledgement(latest.text)) return null;
@@ -140,8 +143,10 @@ export function classifyTrigger({ latest, group, policy = WAKE_DEFAULTS, now = D
   if (!latest.text && latest.kinds?.length) return null;
   // A three-character fragment ("666", "弄你吗") has no conversational hook to join.
   if (latest.text.trim().length < 4) return null;
-  if (laya?.candidate && laya.topic === 'ordinary' && laya.sensitivity === 0) {
-    return hit('laya_candidate', 'medium');
+  if (baseCandidate && laya.topic === 'ordinary' && laya.sensitivity === 0) {
+    const ambient = hit('laya_candidate', 'medium');
+    if (!probeVeto) return ambient;
+    if (ambient) onProbeVeto?.();
   }
   return null;
 }

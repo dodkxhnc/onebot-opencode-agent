@@ -825,7 +825,7 @@ async function queueWake(groupId, { reason, layaMeta, noticeId, message: trigger
     const recent = group.context.filter((m) => (!m.notice_type || m.id === noticeId) && !isServiceReceipt(m)).slice(-8);
     if (triggerNotice && !recent.includes(triggerNotice)) recent.push(triggerNotice);
     const input = recent.map(describeMessage).join('\n').slice(-4000);
-    decision = await laya.judge(input, { trigger: noticeId ? GROUP_BAN_REASON : undefined });
+    decision = await laya.judge(input, { trigger: noticeId ? GROUP_BAN_REASON : reason });
   }
   const sensitivity = sensitivityMeta(decision);
   if (triggerNotice && decision && (!decision.candidate || sensitivity)) return skipWake(target, reason, 'laya_silent');
@@ -892,7 +892,7 @@ async function queuePrivateWake(userId, reason = 'private_message') {
   const isOwner = (privCfg.ownerIds || []).map(String).includes(String(userId));
   const target = { chat_type: 'private', user_id: userId };
   const recent = chat.context.filter((m) => !m.self).slice(-8);
-  const decision = await laya.judge(recent.map(describeMessage).join('\n'));
+  const decision = await laya.judge(recent.map(describeMessage).join('\n'), { trigger: reason });
   const fatigue = decision ? await assessFatigue(chat, target, reason, recent.at(-1), { isOwner, styleCfg: inputPolicy.botStyle }) : null;
   if (fatigue?.blocked) return skipWake(target, reason, fatigue.blocked);
   const offlineBlock = () => (!decision || !fatigue?.verdict) && offlineWakeBlock({ reason, chat, policy: inputPolicy, recentTriggers: state.privateTriggers });
@@ -1003,10 +1003,11 @@ async function review(groupId) {
     await botStyleInFlight.get(String(latest.user_id));
   }
   const layaInput = recent.map(describeMessage).join('\n').slice(-4000);
-  const decision = await laya.judge(layaInput);
+  const decision = await laya.judge(layaInput, { trigger: 'laya_candidate' });
   if (groupMuteBlock(group) || latest.seq <= group.cursor) return;
+  let probeVeto = false;
   const trigger = classifyTrigger({ latest, group, policy, now: Date.now(), selfIds, laya: decision, random: Math.random,
-    risk: riskFor(latest.user_id, policy) });
+    risk: riskFor(latest.user_id, policy), onProbeVeto: () => { probeVeto = true; } });
   save();
   // Check targeted mockery even when a third-party reply or Bot style blocks ordinary chatter.
   if ((!trigger || trigger.reason === 'laya_candidate') && !interventionCoolingDown(group)
@@ -1023,6 +1024,9 @@ async function review(groupId) {
         return;
       }
     }
+  }
+  if (probeVeto && latestChatMessage(group)?.seq === latest.seq && botStyleAllows(groupId, latest, 'laya_candidate')) {
+    console.log(JSON.stringify({ event: 'wake-judge-probe-veto', judge_probe: decision.judge_probe }));
   }
   if (trigger && botStyleAllows(groupId, latest, trigger.reason)) {
     gather(groupId, { reason: trigger.reason, message: latest, layaMeta: { task: 'judge', input: layaInput, output: decision } });

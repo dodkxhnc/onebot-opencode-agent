@@ -210,6 +210,32 @@ node --env-file-if-exists=.env scripts/smoke-laya-fatigue.js
 
 默认数据集在 `data/laya/datasets/ai-vibe-v1/`，训练输出在 `data/laya/models/ai-vibe-probe-v1/`。可用 `LAYA_AI_VIBE_PROBE` 指向本地 `probe.pt`，再重启 Laya 服务。没有权重时 `/bot-style` 回退到基础模型，`/ai-vibe` 不可用。训练集、评测集和权重均只保存在本地。
 
+### 可选：训练与启用 Laya 发言决策探针
+
+发言决策探针复用 `/judge` 已计算的隐藏态，无需二次编码。将环境变量传给 **Laya Python 服务**并重启：
+
+| 变量 | 行为 |
+| --- | --- |
+| `LAYA_JUDGE_PROBE_MODE` | `off` 不加载；`shadow`（默认）在自主候选或不带 `trigger` 的 `/judge` 请求中返回诊断；`enforce` 只否决低于阈值的 `laya_candidate`。显式唤醒、禁言提醒、干预、私聊和回答 Bot 提问的路径不受否决影响。 |
+| `LAYA_JUDGE_PROBE_PATH` | 默认是 `LAYA_MODEL_PATH` 同级 `models/judge-probe/probe.pt`。 |
+| `LAYA_JUDGE_PROBE_THRESHOLD` | 可选的 `[0, 1]` 阈值；不设置则使用权重内的验证集推荐值。 |
+
+权重缺失或不兼容时沿用基础 `/judge` 判定。入队候选的诊断在 `laya.output.judge_probe`；被否决的自主候选可查看 `wake-judge-probe-veto` 事件。探针不会将基础模型的沉默判定改为发言。
+
+在装有 CPU PyTorch、Laya **0.4.31** 和 `scikit-learn` 的本地环境中，用授权的 `decisions.jsonl` 构建数据、训练并评测：
+
+```bash
+node scripts/build-laya-judge-dataset.js --input ./data/wake/decisions.jsonl
+nice -n 19 ionice -c3 env OMP_NUM_THREADS=2 TORCH_NUM_THREADS=2 \
+  data/laya/venv/bin/python scripts/train-laya-judge-probe.py --model ./data/laya/model --threads 2
+```
+
+数据构建默认按有效记录的唤醒时间识别最新 `prompt_sha`（可用 `--prompt-sha` 指定），按群内时间切分训练、验证和盲测。边界附近的窗口会移除；验证或盲测里出现过的消息（包括常见短句）也会从更早的切分中清除，切分缺少任一标签时需补充样本。`--gap-minutes` 默认 50，自定义上下文保留时间时请相应调整；`--older-prompt-shas` 可为训练集补充更早的 prompt 版本。默认汇报整体及逐群指标；可选 `--high-volume-groups 10001,10002`（示例群号）另行统计 `high_volume` 与 `other_groups`。
+
+数据默认保存在 `data/laya/datasets/judge/`。训练默认使用 2 线程，支持 `--extract-only` 提前缓存嵌入；阈值从验证集选定，盲测结果写入 `data/laya/models/judge-probe/report.json`，同目录的 `probe.pt` 供服务加载。报告用盲测文件行号定位抽查样本，不包含原文。数据、缓存、评测报告和权重均应留在 Git 忽略的本地 `data/` 下。
+
+用 `shadow` 或 `off` 收集重训和盲测样本。在 `enforce` 下，已否决的候选不会交给主模型打标；只用同期日志重训，无法衡量这部分被否决消息的召回率。
+
 ---
 
 ## 协议兼容

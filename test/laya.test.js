@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { buildDecisionRecord } from '../src/decision-log.js';
 import { assessTopic, decisionPrompt, hasNameCandidate, nicknameAliases, LayaObserver, LayaClient } from '../src/laya.js';
 
 test('nickname abbreviations are candidates, without one-character overmatching', () => {
@@ -48,6 +49,43 @@ test('missing socket gives bounded unavailable result without disrupting chat', 
   const client = new LayaClient({ socketPath: '/nonexistent/laya.sock', timeoutMs: 50 });
   assert.equal(await client.judge('测试'), null);
   assert.equal(client.status().available, false);
+});
+
+test('judge diagnostics survive the client and decision log without changing teacher labels', async (t) => {
+  const probe = { mode: 'shadow', prob: 0.15, threshold: 0.3, decision: 'silent' };
+  const server = http.createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const { text, trigger } = JSON.parse(body);
+    assert.equal(request.url, '/judge');
+    assert.equal(trigger, 'laya_candidate');
+    const decision = { topic: 'ordinary', sensitivity: 0, candidate: true };
+    if (text === '影子评分') decision.judge_probe = probe;
+    if (text === '无效评分') decision.judge_probe = { ...probe, prob: 2 };
+    if (text === '否决候选') Object.assign(decision, {
+      judge_probe: { ...probe, mode: 'enforce' }, candidate: false, reason: 'probe_filtered',
+    });
+    response.end(JSON.stringify(decision));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = new LayaClient({ host: '127.0.0.1', port: server.address().port });
+  const judge = (text) => client.judge(text, { trigger: 'laya_candidate' });
+  const baseline = { topic: 'ordinary', sensitivity: 0, candidate: true };
+  assert.deepEqual(await judge('基础判定'), baseline);
+  assert.deepEqual(await judge('无效评分'), baseline);
+  const shadow = await judge('影子评分');
+  assert.deepEqual(shadow, { ...baseline, judge_probe: probe });
+  assert.deepEqual(await judge('否决候选'), { ...baseline, candidate: false, reason: 'probe_filtered',
+    judge_probe: { ...probe, mode: 'enforce' } });
+  const entry = { group_id: '10001', reason: 'laya_candidate', laya: { task: 'judge', input: '示例', output: shadow } };
+  const record = buildDecisionRecord({ entry, ledgerSummary: { sent: 1 } });
+  assert.deepEqual(record.laya.output, shadow);
+  assert.equal(record.trainable, true);
+  assert.deepEqual(record.teacher, { speech: 'reply' });
+  const skipped = buildDecisionRecord({ entry, staleReason: 'stale' });
+  assert.equal(skipped.trainable, false);
+  assert.equal(skipped.teacher, null);
 });
 
 test('fatigue uses its own endpoint and rejects invalid or timed-out decisions', async (t) => {

@@ -92,6 +92,25 @@ test('a short message right after my question is an answer candidate', () => {
     selfIds: new Set(), laya: { candidate: true, topic: 'ordinary', sensitivity: 0 }, random: () => 1 }), null);
 });
 
+test('a judge probe veto removes only the ambient candidate path', () => {
+  const now = 1_000_000;
+  const latest = { ...message(), text: '周末可以去公园了' };
+  const decision = { topic: 'ordinary', sensitivity: 0, candidate: true,
+    judge_probe: { mode: 'shadow', decision: 'silent', prob: 0.1, threshold: 0.2 } };
+  const filtered = { ...decision, candidate: false, reason: 'probe_filtered',
+    judge_probe: { ...decision.judge_probe, mode: 'enforce' } };
+  const classify = (laya, group = { context: [] }, changes = {}) => classifyTrigger({
+    now, group, latest: { ...latest, ...changes }, laya, selfIds: new Set(['99']),
+  });
+  assert.equal(classify(decision)?.reason, 'laya_candidate');
+  assert.equal(classify(filtered), null);
+  assert.equal(classify(filtered, undefined, { addressed: true })?.reason, 'mention');
+  assert.equal(classify(filtered, undefined, { replyTo: '99' })?.reason, 'reply_to_me');
+  const group = { context: [{ ...latest, self: true, seq: latest.seq - 1, text: '周末去公园吗？' }] };
+  assert.equal(classify(filtered, group)?.reason, 'answer_question');
+  assert.equal(classify({ ...decision, candidate: false }, group), null);
+});
+
 test('a negative or unavailable Laya decision never falls through to random chatter', () => {
   const latest = message({ message: [{ type: 'text', data: { text: '今晚吃火锅' } }] });
   const chatter = [1, 2, 3].map((n) => ({ seq: latest.seq - n, self: false, at: 1_000_000 - n * 1000, text: '闲聊' }));

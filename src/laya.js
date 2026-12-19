@@ -174,7 +174,19 @@ export class LayaClient {
             ...(value.probabilities && typeof value.probabilities === 'object' ? { probabilities: value.probabilities } : {}),
           };
         }
-        return { topic: value.topic, sensitivity: Math.min(3, Math.max(0, value.sensitivity)), candidate: value.candidate };
+        const decision = { topic: value.topic, sensitivity: Math.min(3, Math.max(0, value.sensitivity)), candidate: value.candidate };
+        const probe = value.judge_probe;
+        if (probe && Number.isFinite(probe.prob) && probe.prob >= 0 && probe.prob <= 1
+            && Number.isFinite(probe.threshold) && probe.threshold >= 0 && probe.threshold <= 1
+            && probe.decision === (probe.prob >= probe.threshold ? 'reply' : 'silent')
+            && ['shadow', 'enforce'].includes(probe.mode)) {
+          decision.judge_probe = { prob: probe.prob, decision: probe.decision, threshold: probe.threshold, mode: probe.mode };
+          if (trigger === 'laya_candidate' && value.reason === 'probe_filtered'
+              && !value.candidate && probe.mode === 'enforce' && probe.decision === 'silent') {
+            decision.reason = value.reason;
+          }
+        }
+        return decision;
       } catch {
         this.metrics.available = false;
         this.metrics.failures++;

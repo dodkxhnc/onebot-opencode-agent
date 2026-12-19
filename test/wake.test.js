@@ -108,6 +108,9 @@ test('online Laya governs wakes despite legacy limits; unavailable Laya falls ba
   const highGroup = 300001;
   const sent = [], lookedUp = [];
   const calls = [];
+  const shadowProbe = { mode: 'shadow', prob: 0.1, threshold: 0.3, decision: 'silent' };
+  const enforceProbe = { ...shadowProbe, mode: 'enforce' };
+  let probe = shadowProbe;
   let fatigue = 'fresh', candidate = true, failJudge = false;
   let allShut = 0;
   fs.writeFileSync(path.join(dir, 'policy.json'), JSON.stringify({ globalHourLimit: 0, globalLowProbHourLimit: 0,
@@ -130,12 +133,19 @@ test('online Laya governs wakes despite legacy limits; unavailable Laya falls ba
   const events = new WebSocketServer({ server: snow });
   const laya = http.createServer(async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
-    calls.push({ endpoint: req.url, ...JSON.parse(body) });
+    const request = JSON.parse(body);
+    calls.push({ endpoint: req.url, ...request });
     if ((req.url === '/judge' && failJudge) || (req.url === '/fatigue' && fatigue == null)) {
       res.writeHead(503);
       return res.end();
     }
-    res.end(JSON.stringify(req.url === '/fatigue' ? { fatigue } : { topic: 'ordinary', sensitivity: 0, candidate }));
+    if (req.url === '/fatigue') return res.end(JSON.stringify({ fatigue }));
+    const decision = { topic: 'ordinary', sensitivity: 0, candidate };
+    if (req.url === '/judge' && request.trigger === 'laya_candidate') {
+      decision.judge_probe = probe;
+      if (probe.mode === 'enforce' && candidate) Object.assign(decision, { candidate: false, reason: 'probe_filtered' });
+    }
+    res.end(JSON.stringify(decision));
   });
   const socket = path.join(dir, 'laya.sock');
   await new Promise((resolve) => laya.listen(socket, resolve));
@@ -147,7 +157,8 @@ test('online Laya governs wakes despite legacy limits; unavailable Laya falls ba
     cwd: root, env: { ...process.env, WAKE_DATA_DIR: dir, WAKE_RELAY_SOCKET: '', LAYA_TCP: '', ...env },
   });
   let errors = ''; daemon.stderr.on('data', (x) => errors += x);
-  daemon.stdout.resume();
+  let stdout = '';
+  daemon.stdout.on('data', (chunk) => { stdout += chunk; });
   t.after(async () => {
     if (daemon.exitCode === null && daemon.signalCode === null) {
       const closed = new Promise((resolve) => daemon.once('close', resolve));
@@ -256,7 +267,15 @@ test('online Laya governs wakes despite legacy limits; unavailable Laya falls ba
   assert.equal(queue()[3].reason, 'laya_candidate');
   assert.equal(queue()[3].laya.task, 'judge');
   assert.equal(queue()[3].laya.output.candidate, true);
+  assert.deepEqual(queue()[3].laya.output.judge_probe, shadowProbe);
   assert.equal(queue()[3].fatigue, undefined);
+
+  probe = enforceProbe;
+  chat(18, { group_id: 10002 });
+  await until(() => stdout.includes('"event":"wake-judge-probe-veto"'));
+  const veto = stdout.split('\n').find((line) => line.includes('"event":"wake-judge-probe-veto"'));
+  assert.deepEqual(JSON.parse(veto).judge_probe, enforceProbe);
+  assert.equal(queue().length, 4);
 
   const dm = (message_id, user_id = 4, self = false) => push({
     post_type: self ? 'message_sent' : 'message', message_type: 'private', sub_type: 'friend',
@@ -265,6 +284,7 @@ test('online Laya governs wakes despite legacy limits; unavailable Laya falls ba
   });
   dm(21);
   await until(() => queue().length === 5);
+  assert.ok(calls.some((call) => call.endpoint === '/judge' && call.trigger === 'private_message'));
   dm(22);
   await until(() => queue().length === 6);
   fatigue = 'tired';
